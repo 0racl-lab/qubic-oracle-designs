@@ -1,0 +1,45 @@
+# aio-qubic-dev-kit override: adds the ContentRead (7) and HttpRead (9) oracle services to the kit's
+# "oracle" profile. install.sh copies this next to the kit's docker-compose.yml and adds it to
+# COMPOSE_FILE in the kit's .env, so `./scripts/up.sh --oracle` picks it up.
+#
+# Needs core-lite and oracle-machine patched with patches/qubic-core and patches/oracle-machine
+# (install.sh does that), so core-lite knows the interfaces and the OM node routes them.
+services:
+  oracle-machine:
+    environment:
+      - READ_CONTENT_SERVICE_HOST=oracle-content
+      - READ_CONTENT_SERVICE_PORT=31850
+      - READ_HTTP_SERVICE_HOST=oracle-http
+      - READ_HTTP_SERVICE_PORT=31852
+
+  oracle-content:
+    profiles: ["oracle"]
+    image: aio-oracle-machine
+    command: ["read_content_service", "--log", "/oracle/logs/read_content_service.log"]
+    environment:
+      - READ_CONTENT_SERVICE_PORT=31850
+      - CONTENT_IPFS_GATEWAYS=${CONTENT_IPFS_GATEWAYS:-https://ipfs.io,https://dweb.link}
+      - CONTENT_ARWEAVE_GATEWAYS=${CONTENT_ARWEAVE_GATEWAYS:-https://arweave.net}
+      - CONTENT_MIRRORS=${CONTENT_MIRRORS:-}
+      - CONTENT_FETCH_TIMEOUT_S=${CONTENT_FETCH_TIMEOUT_S:-20}
+    volumes:
+      - oracle_logs:/oracle/logs
+    networks:
+      - qubicnet
+    restart: unless-stopped
+
+  oracle-http:
+    profiles: ["oracle"]
+    image: aio-oracle-machine
+    command: ["read_http_service", "--log", "/oracle/logs/read_http_service.log"]
+    environment:
+      - READ_HTTP_SERVICE_PORT=31852
+      - HTTP_READ_FRANKFURTER_HOSTS=${HTTP_READ_FRANKFURTER_HOSTS:-https://api.frankfurter.dev}
+      - HTTP_READ_OPENMETEO_ARCHIVE_HOSTS=${HTTP_READ_OPENMETEO_ARCHIVE_HOSTS:-https://archive-api.open-meteo.com}
+      # Open-Meteo's free API is non-commercial; a key is only for your own commercial testing
+      - HTTP_READ_OPENMETEO_APIKEY=${HTTP_READ_OPENMETEO_APIKEY:-}
+    volumes:
+      - oracle_logs:/oracle/logs
+    networks:
+      - qubicnet
+    restart: unless-stopped

@@ -1,7 +1,7 @@
-From d42b50891e6c5c8b0ad28c781a3a23b4a3dce306 Mon Sep 17 00:00:00 2001
+From c7ddd179740b49e5d9f6d7a627ad1d30c5c2f167 Mon Sep 17 00:00:00 2001
 From: 0racl-lab <360770237+0racl-lab@users.noreply.github.com>
-Date: Tue, 24 Nov 2026 17:41:59 +0000
-Subject: [PATCH 1/3] Add oracle interfaces EvmCallRead (5) and UtxoTxRead (6)
+Date: Mon, 14 Dec 2026 14:17:38 +0000
+Subject: [PATCH 1/4] Add oracle interfaces EvmCallRead (5) and UtxoTxRead (6)
 
 EvmCallRead: read EVM contract state (eth_call) at a finalized block, pinned
 by block hash. UtxoTxRead: one output of a confirmed Dogecoin / Bitcoin /
@@ -24,10 +24,10 @@ Claude-Session: https://claude.ai/code/session_01QHXGjDwxBARUytE2smA8oq
  create mode 100644 src/oracle_interfaces/UtxoTxRead.h
 
 diff --git a/src/Qubic.vcxproj b/src/Qubic.vcxproj
-index a53a80b..76e9f72 100644
+index 84c5e594..687ce9fa 100644
 --- a/src/Qubic.vcxproj
 +++ b/src/Qubic.vcxproj
-@@ -123,6 +123,8 @@
+@@ -125,6 +125,8 @@
      <ClInclude Include="oc_core\snapshot_files.h" />
      <ClInclude Include="oc_interfaces\Mock.h" />
      <ClInclude Include="oracle_interfaces\QubicLogRead.h" />
@@ -37,10 +37,10 @@ index a53a80b..76e9f72 100644
      <ClInclude Include="platform\concurrency.h" />
      <ClInclude Include="four_q.h" />
 diff --git a/src/Qubic.vcxproj.filters b/src/Qubic.vcxproj.filters
-index 2a9d5f3..64e66b4 100644
+index 3c74ae87..136c3a53 100644
 --- a/src/Qubic.vcxproj.filters
 +++ b/src/Qubic.vcxproj.filters
-@@ -469,6 +469,12 @@
+@@ -475,6 +475,12 @@
      <ClInclude Include="oracle_interfaces\QubicLogRead.h">
        <Filter>oracle_interfaces</Filter>
  	</ClInclude>
@@ -54,7 +54,7 @@ index 2a9d5f3..64e66b4 100644
        <Filter>optimizations</Filter>
      </ClInclude>
 diff --git a/src/oracle_core/oracle_interfaces_def.h b/src/oracle_core/oracle_interfaces_def.h
-index db22134..d386b21 100644
+index e71e8936..ea96f7b7 100644
 --- a/src/oracle_core/oracle_interfaces_def.h
 +++ b/src/oracle_core/oracle_interfaces_def.h
 @@ -25,6 +25,14 @@ namespace OI
@@ -81,7 +81,7 @@ index db22134..d386b21 100644
  		// add new interface above this line (with DEFINE_ORACLE_INTERFACE; the order must match the interfaces indices)
  	};
  
-@@ -70,6 +80,8 @@ namespace OI
+@@ -88,6 +98,8 @@ namespace OI
  		REGISTER_ORACLE_INTERFACE(DogeShareValidation);
  		REGISTER_ORACLE_INTERFACE(EvmLogRead);
  		REGISTER_ORACLE_INTERFACE(QubicLogRead);
@@ -92,7 +92,7 @@ index db22134..d386b21 100644
  		for (uint32_t idx = 0; idx < oracleInterfacesCount; ++idx)
 diff --git a/src/oracle_interfaces/EvmCallRead.h b/src/oracle_interfaces/EvmCallRead.h
 new file mode 100644
-index 0000000..f114cf1
+index 00000000..f114cf1e
 --- /dev/null
 +++ b/src/oracle_interfaces/EvmCallRead.h
 @@ -0,0 +1,143 @@
@@ -241,7 +241,7 @@ index 0000000..f114cf1
 +};
 diff --git a/src/oracle_interfaces/UtxoTxRead.h b/src/oracle_interfaces/UtxoTxRead.h
 new file mode 100644
-index 0000000..977d806
+index 00000000..977d8063
 --- /dev/null
 +++ b/src/oracle_interfaces/UtxoTxRead.h
 @@ -0,0 +1,169 @@
@@ -415,12 +415,12 @@ index 0000000..977d806
 +    }
 +};
 diff --git a/test/oracle_engine.cpp b/test/oracle_engine.cpp
-index 15c2ab2..4f4b00c 100644
+index 9c42a481..0adb63e2 100644
 --- a/test/oracle_engine.cpp
 +++ b/test/oracle_engine.cpp
-@@ -2147,3 +2147,252 @@ TEST(QubicLogReadOracle, DeterministicQueryBytes)
- 	build(b);
- 	EXPECT_EQ(compareMem(&a, &b, sizeof(Q::OracleQuery)), 0);
+@@ -2189,3 +2189,252 @@ TEST(OracleInterfaces, ReplyIsValidRegistry)
+ 	qubicReply.code = OI::QubicLogRead::RESULT_TX_NOT_FOUND;
+ 	EXPECT_FALSE(OI::replyIsValidFunc[OI::QubicLogRead::oracleInterfaceIndex](anyQuery, &qubicReply));
  }
 +
 +// --- EvmCallRead oracle interface (generic cross-chain read of EVM state at a finalized block) ---

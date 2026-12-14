@@ -1,7 +1,10 @@
 # HttpRead: a plan for reading web APIs from Qubic contracts
 
-> **Status:** plan and draft interface for discussion. Not implemented, not reviewed by the core or oracle team.
-> Draft header: [`oracle_interfaces/HttpRead.h`](../oracle_interfaces/HttpRead.h). It compiles against qubic/core and passes contract-verify.
+> **Status:** phase 1 implemented as patches, tested, not yet reviewed by the core or oracle team.
+> - qubic/core: [`patches/qubic-core/`](../patches/qubic-core), with the interface header [`oracle_interfaces/HttpRead.h`](../oracle_interfaces/HttpRead.h) at index 9
+> - qubic/oracle-machine: [`patches/oracle-machine/`](../patches/oracle-machine), service `oracles/read_http`: sources `frankfurter` and `openmeteo_ar`, 81-check selftest
+> - qubic-cli: [`patches/qubic-cli/`](../patches/qubic-cli) (`-queryoracle http "..."`); try it on a local testnet with [`devkit/`](../devkit)
+> - Phases 2–4 below are still plans.
 
 **In one line:** a contract asks for one value from an approved public web API (an exchange rate on a date, a day's rainfall, an official published figure), and computors accept the reply only if a quorum of their oracle machines read the same thing.
 
@@ -46,7 +49,7 @@ So an "any URL" oracle would rarely reach agreement, and would be dangerous when
 5. **Public data only, no keys in queries.** If a source needs a key, every operator holds their own key on their own machine, and the adapter must produce identical output whoever's key is used. Sources that need keys are discouraged in phase 1.
 6. **Combine sources inside the oracle machine, not in contracts.** An adapter can be a *combined source* that reads several providers for the same pinned moment and averages them, with deterministic rounding. This follows the existing Price oracle: its `gate_mexc` source averages gate.io and MEXC for QUBIC/USDT, and its `binance_mexc` and `binance_gate` sources do the same. The contract still sends one query and gets one value.
 
-## Draft interface
+## Interface
 
 | Query field | Size | Meaning |
 |---|---|---|
@@ -66,7 +69,7 @@ Query: 256 bytes. Reply: 160 bytes, made up of `code`, `valueType`, `intValue` (
 
 ## What an adapter looks like (oracle-machine side)
 
-A sketch of the Python an adapter would provide to a shared `read_http` service. The service owns everything else: the framing, the double fetch, the agreement checks and the reply encoding.
+The real adapters are in `oracles/read_http/read_http_service.py` (patch 0004). This was the original sketch: The service owns everything else: the framing, the double fetch, the agreement checks and the reply encoding.
 
 ```python
 class Frankfurter(Adapter):
@@ -195,7 +198,7 @@ One more source in the oracle machine's `read_http` service, documented in [`Htt
 | Phase | Delivers | Needs |
 |---|---|---|
 | **0. Agree** | Confirm with the core and oracle team that a narrow HttpRead is wanted, and agree the interface shape and fee | This note; a dev-channel thread |
-| **1. Historical values** | The `HttpRead` interface; a shared `read_http` service with the double fetch and agreement checks; Frankfurter and Open-Meteo archive adapters; recorded-response selftests; core tests in the style of this repo's other interfaces | No core engine change |
+| **1. Historical values** (implemented) | The `HttpRead` interface; a shared `read_http` service with the double fetch and agreement checks; Frankfurter and Open-Meteo archive adapters; recorded-response selftests; core tests in the style of this repo's other interfaces | No core engine change |
 | **2. Combined sources and finality** | Combined-source adapters (several providers averaged inside the machine, like `gate_mexc`); `NOT_FINAL` handling for figures that are published once final | Sources with suitable terms |
 | **3. Moving values** | Values that change all day, handled the way Price handles prices: pinned to an exact timestamp, from providers that can answer "the value at time T", combined across providers | No engine change while answers stay byte-identical |
 | **4. Voted-in feeds** | The `feedreg` source in `read_http` and the FeedRegistry contract (see above) | Core team agreement that oracle machines may read contract state; a contract proposal and vote |

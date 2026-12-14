@@ -1,0 +1,346 @@
+From 8c1604c32888f37dabfbfdce01cb7a4c117613c4 Mon Sep 17 00:00:00 2001
+From: 0racl-lab <360770237+0racl-lab@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 14:21:18 +0000
+Subject: [PATCH] Add ContentRead and HttpRead to -queryoracle
+
+Query strings, query and reply formatting for two proposed oracle
+interfaces, so developers can send user queries to them on a testnet:
+
+  -queryoracle http "frankfurter,1,2024-01-02,rate,decimal:6,EUR,USD"
+  -queryoracle content "<sha256>,ipfs:<cid>,json:meta.licence"
+
+Needs the core submodule with the ContentRead (7) and HttpRead (9)
+interfaces (patches in 0racl-lab/qubic-oracle-designs); they are not in
+qubic/core yet.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QHXGjDmZrd9FPHbGxTLoBt
+---
+ qpi_adapter.cpp | 262 ++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 262 insertions(+)
+
+diff --git a/qpi_adapter.cpp b/qpi_adapter.cpp
+index 1709082..a4d1340 100644
+--- a/qpi_adapter.cpp
++++ b/qpi_adapter.cpp
+@@ -79,6 +79,98 @@ static std::string oracleReplyToString(const typename OI::Mock::OracleReply& rep
+ 	return std::string("Mock::OracleReply(echoedValue = ") + std::to_string(reply.echoedValue) + ", doubledValue = " + std::to_string(reply.doubledValue) + ")";
+ }
+ 
++
++// ---- ContentRead / HttpRead (qubic-oracle-designs; need the patched core submodule) ----
++
++static std::string asciiField(const void* data, size_t size)
++{
++	const char* c = (const char*)data;
++	size_t n = 0;
++	while (n < size && c[n])
++		++n;
++	return std::string(c, n);
++}
++
++static std::string printableOrHex(const uint8_t* data, size_t size)
++{
++	bool printable = true;
++	for (size_t i = 0; i < size; ++i)
++		if (data[i] < 0x20 || data[i] > 0x7e)
++			printable = false;
++	if (printable)
++		return "\"" + std::string((const char*)data, size) + "\"";
++	std::vector<char> hex(2 * size + 1, 0);
++	byteToHex(data, hex.data(), (int)size);
++	return std::string("0x") + hex.data();
++}
++
++static std::string contentReadCodeName(QPI::uint64 code)
++{
++	static const char* names[] = { "SUCCESS", "BAD_QUERY", "NOT_FOUND", "BAD_RANGE", "NOT_JSON", "NO_FIELD", "VALUE_TOO_LARGE" };
++	return std::to_string(code) + (code < 7 ? std::string(" ") + names[code] : std::string(" ?"));
++}
++
++static std::string httpReadCodeName(QPI::uint64 code)
++{
++	static const char* names[] = { "SUCCESS", "BAD_QUERY", "SOURCE_UNSUPPORTED", "NO_DATA", "NOT_FINAL", "NO_FIELD", "TYPE_MISMATCH", "VALUE_TOO_LARGE" };
++	return std::to_string(code) + (code < 8 ? std::string(" ") + names[code] : std::string(" ?"));
++}
++
++static std::string oracleQueryToString(const typename OI::ContentRead::OracleQuery& query)
++{
++	const uint8_t* q = (const uint8_t*)&query;
++	std::vector<char> sha(65, 0);
++	byteToHex(q, sha.data(), 32);
++	return std::string("ContentRead::OracleQuery(sha256 = ") + sha.data() +
++		", locatorKind = " + std::to_string(query.locatorKind) +
++		", locator = " + asciiField(q + 48, (size_t)query.locatorLen) +
++		", maxFileSize = " + std::to_string(query.maxFileSize) +
++		", mode = " + std::to_string(query.mode) +
++		", offset = " + std::to_string(query.offset) +
++		", length = " + std::to_string(query.length) +
++		", jsonPath = " + asciiField(q + 144, 64) + ")";
++}
++
++static std::string oracleReplyToString(const typename OI::ContentRead::OracleReply& reply)
++{
++	const uint8_t* r = (const uint8_t*)&reply;
++	size_t n = reply.dataLen <= 512 ? (size_t)reply.dataLen : 512;
++	return std::string("ContentRead::OracleReply(code = ") + contentReadCodeName(reply.code) +
++		", fileSize = " + std::to_string(reply.fileSize) +
++		", dataLen = " + std::to_string(reply.dataLen) +
++		", data = " + printableOrHex(r + 24, n) + ")";
++}
++
++static std::string oracleQueryToString(const typename OI::HttpRead::OracleQuery& query)
++{
++	const uint8_t* q = (const uint8_t*)&query;
++	std::string params;
++	for (int i = 0; i < 4; ++i)
++	{
++		std::string p = asciiField(q + 48 + 32 * i, 32);
++		if (p.empty())
++			break;
++		params += (i ? "," : "") + p;
++	}
++	return std::string("HttpRead::OracleQuery(source = ") + asciiField(q, 32) +
++		", endpoint = " + std::to_string(query.endpoint) +
++		", timestamp = " + toString(query.timestamp) +
++		", params = [" + params + "]" +
++		", field = " + asciiField(q + 176, 64) +
++		", valueType = " + std::to_string(query.valueType) +
++		", decimals = " + std::to_string(query.decimals) + ")";
++}
++
++static std::string oracleReplyToString(const typename OI::HttpRead::OracleReply& reply)
++{
++	const uint8_t* r = (const uint8_t*)&reply;
++	size_t n = reply.textLen <= 128 ? (size_t)reply.textLen : 128;
++	return std::string("HttpRead::OracleReply(code = ") + httpReadCodeName(reply.code) +
++		", valueType = " + std::to_string(reply.valueType) +
++		", intValue = " + std::to_string(reply.intValue) +
++		", text = " + printableOrHex(r + 32, n) + ")";
++}
++
+ template <typename OracleInterface>
+ static std::string callOracleQueryToString(const std::vector<uint8_t>& query)
+ {
+@@ -96,6 +188,10 @@ std::string oracleQueryToString(uint32_t interfaceIndex, const std::vector<uint8
+ 		return callOracleQueryToString<OI::Price>(query);
+ 	case OI::Mock::oracleInterfaceIndex:
+ 		return callOracleQueryToString<OI::Mock>(query);
++	case OI::ContentRead::oracleInterfaceIndex:
++		return callOracleQueryToString<OI::ContentRead>(query);
++	case OI::HttpRead::oracleInterfaceIndex:
++		return callOracleQueryToString<OI::HttpRead>(query);
+ 	default:
+ 		return "[error: unsupported interface]";
+ 	}
+@@ -118,6 +214,10 @@ std::string oracleReplyToString(uint32_t interfaceIndex, const std::vector<uint8
+ 		return callOracleReplyToString<OI::Price>(reply);
+ 	case OI::Mock::oracleInterfaceIndex:
+ 		return callOracleReplyToString<OI::Mock>(reply);
++	case OI::ContentRead::oracleInterfaceIndex:
++		return callOracleReplyToString<OI::ContentRead>(reply);
++	case OI::HttpRead::oracleInterfaceIndex:
++		return callOracleReplyToString<OI::HttpRead>(reply);
+ 	default:
+ 		return "[error: unsupported interface]";
+ 	}
+@@ -131,6 +231,10 @@ std::string oracleInterfaceToString(uint32_t interfaceIndex)
+ 		return "Price";
+ 	case OI::Mock::oracleInterfaceIndex:
+ 		return "Mock";
++	case OI::ContentRead::oracleInterfaceIndex:
++		return "ContentRead";
++	case OI::HttpRead::oracleInterfaceIndex:
++		return "HttpRead";
+ 	default:
+ 		return "[error: unsupported interface]";
+ 	}
+@@ -146,6 +250,14 @@ uint32_t stringToOracleInterface(const char* oracleInterfaceString)
+ 	{
+ 		return OI::Mock::oracleInterfaceIndex;
+ 	}
++	else if (strcasecmp(oracleInterfaceString, "ContentRead") == 0 || strcasecmp(oracleInterfaceString, "content") == 0)
++	{
++		return OI::ContentRead::oracleInterfaceIndex;
++	}
++	else if (strcasecmp(oracleInterfaceString, "HttpRead") == 0 || strcasecmp(oracleInterfaceString, "http") == 0)
++	{
++		return OI::HttpRead::oracleInterfaceIndex;
++	}
+ 	else
+ 	{
+ 		return UINT32_MAX;
+@@ -168,6 +280,20 @@ void printOracleQueryParamHelp(uint32_t interfaceIndex)
+ 	case OI::Mock::oracleInterfaceIndex:
+ 		LOG("As [QUERY_PARAMS] pass an unsigned integer value.\n");
+ 		break;
++	case OI::ContentRead::oracleInterfaceIndex:
++		LOG("As [QUERY_PARAMS] pass [sha256 hex],[locator],[mode] or [sha256 hex],[locator],[mode],[maxFileSize] (default 1048576).\n");
++		LOG("[locator] is none, ipfs:CID or ar:ARWEAVE_ID. [mode] is size, range:OFFSET:LENGTH or json:PATH.\n");
++		LOG("Examples:\n");
++		LOG("    9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08,ipfs:bafkrei...,size\n");
++		LOG("    9f86...0a08,none,json:meta.licence,4096\n");
++		break;
++	case OI::HttpRead::oracleInterfaceIndex:
++		LOG("As [QUERY_PARAMS] pass [source],[endpoint],[YYYY-MM-DD],[field],[type],[param1],...,[param4].\n");
++		LOG("[type] is decimal:DECIMALS (0..18), text or bool.\n");
++		LOG("Examples:\n");
++		LOG("    frankfurter,1,2024-01-02,rate,decimal:6,EUR,USD                        (ECB EUR/USD on a closed day)\n");
++		LOG("    openmeteo_ar,1,2024-06-01,value,decimal:1,51.5074,-0.1278,precipitation_sum   (ERA5 daily rainfall, mm)\n");
++		break;
+ 	}
+ }
+ 
+@@ -245,6 +371,138 @@ static bool parseOracleQueryParams(const char* paramString, typename OI::Price::
+ 	return true;
+ }
+ 
++
++static bool parseOracleQueryParams(const char* paramString, typename OI::ContentRead::OracleQuery& query)
++{
++	uint8_t* q = (uint8_t*)&query;
++	std::vector<std::string> parts = splitString(paramString, ",");
++	if (parts.size() < 3 || parts.size() > 4)
++	{
++		LOG("Expected 3 or 4 comma-separated values.\n");
++		return false;
++	}
++	if (parts[0].size() != 64)
++	{
++		LOG("[sha256] must be 64 hex characters.\n");
++		return false;
++	}
++	hexToByte(parts[0].c_str(), q, 32);
++
++	const std::string& loc = parts[1];
++	std::string locator;
++	if (loc == "none")
++		query.locatorKind = OI::ContentRead::LocatorKind::none;
++	else if (loc.rfind("ipfs:", 0) == 0)
++		query.locatorKind = OI::ContentRead::LocatorKind::ipfsCid, locator = loc.substr(5);
++	else if (loc.rfind("ar:", 0) == 0)
++		query.locatorKind = OI::ContentRead::LocatorKind::arweave, locator = loc.substr(3);
++	else
++	{
++		LOG("[locator] must be none, ipfs:CID or ar:ID.\n");
++		return false;
++	}
++	if (locator.size() > 64)
++	{
++		LOG("The locator must have 64 characters at most.\n");
++		return false;
++	}
++	query.locatorLen = locator.size();
++	memcpy(q + 48, locator.data(), locator.size());
++
++	const std::string& mode = parts[2];
++	if (mode == "size")
++		query.mode = OI::ContentRead::Mode::size;
++	else if (mode.rfind("range:", 0) == 0)
++	{
++		unsigned long long offset = 0, length = 0;
++		if (sscanf(mode.c_str() + 6, "%llu:%llu", &offset, &length) != 2)
++		{
++			LOG("Use range:OFFSET:LENGTH.\n");
++			return false;
++		}
++		query.mode = OI::ContentRead::Mode::byteRange;
++		query.offset = offset;
++		query.length = length;
++	}
++	else if (mode.rfind("json:", 0) == 0)
++	{
++		std::string path = mode.substr(5);
++		if (path.size() > 64)
++		{
++			LOG("The JSON path must have 64 characters at most.\n");
++			return false;
++		}
++		query.mode = OI::ContentRead::Mode::jsonField;
++		memcpy(q + 144, path.data(), path.size());
++	}
++	else
++	{
++		LOG("[mode] must be size, range:OFFSET:LENGTH or json:PATH.\n");
++		return false;
++	}
++	query.maxFileSize = 1048576;
++	if (parts.size() == 4)
++	{
++		try { query.maxFileSize = std::stoull(parts[3]); }
++		catch (...) { LOG("[maxFileSize] must be an unsigned integer.\n"); return false; }
++	}
++	return true;
++}
++
++static bool parseOracleQueryParams(const char* paramString, typename OI::HttpRead::OracleQuery& query)
++{
++	uint8_t* q = (uint8_t*)&query;
++	std::vector<std::string> parts = splitString(paramString, ",");
++	if (parts.size() < 5 || parts.size() > 9)
++	{
++		LOG("Expected [source],[endpoint],[date],[field],[type] and up to 4 parameters.\n");
++		return false;
++	}
++	if (parts[0].empty() || parts[0].size() > 32 || parts[3].empty() || parts[3].size() > 64)
++	{
++		LOG("[source] must have 1..32 characters and [field] 1..64.\n");
++		return false;
++	}
++	memcpy(q, parts[0].data(), parts[0].size());
++	try { query.endpoint = std::stoull(parts[1]); }
++	catch (...) { LOG("[endpoint] must be an unsigned integer.\n"); return false; }
++
++	unsigned int year = 0, month = 0, day = 0;
++	if (sscanf(parts[2].c_str(), "%u-%u-%u", &year, &month, &day) != 3 || !query.timestamp.setIfValid(year, month, day, 0, 0, 0))
++	{
++		LOG("[date] must be a valid YYYY-MM-DD.\n");
++		return false;
++	}
++	memcpy(q + 176, parts[3].data(), parts[3].size());
++
++	const std::string& type = parts[4];
++	if (type.rfind("decimal:", 0) == 0)
++	{
++		query.valueType = OI::HttpRead::ValueType::decimal;
++		try { query.decimals = std::stoull(type.substr(8)); }
++		catch (...) { LOG("Use decimal:N.\n"); return false; }
++	}
++	else if (type == "text")
++		query.valueType = OI::HttpRead::ValueType::text;
++	else if (type == "bool")
++		query.valueType = OI::HttpRead::ValueType::boolean;
++	else
++	{
++		LOG("[type] must be decimal:N, text or bool.\n");
++		return false;
++	}
++	for (size_t i = 5; i < parts.size(); ++i)
++	{
++		if (parts[i].empty() || parts[i].size() > 32)
++		{
++			LOG("Each parameter must have 1..32 characters.\n");
++			return false;
++		}
++		memcpy(q + 48 + 32 * (i - 5), parts[i].data(), parts[i].size());
++	}
++	return true;
++}
++
+ template <typename OracleInterface>
+ static std::vector<uint8_t> callParseOracleQueryParams(const char* oracleQueryParams)
+ {
+@@ -269,6 +527,10 @@ std::vector<uint8_t> parseOracleQueryParams(uint32_t interfaceIndex, const char*
+ 		return callParseOracleQueryParams<OI::Price>(oracleQueryString);
+ 	case OI::Mock::oracleInterfaceIndex:
+ 		return callParseOracleQueryParams<OI::Mock>(oracleQueryString);
++	case OI::ContentRead::oracleInterfaceIndex:
++		return callParseOracleQueryParams<OI::ContentRead>(oracleQueryString);
++	case OI::HttpRead::oracleInterfaceIndex:
++		return callParseOracleQueryParams<OI::HttpRead>(oracleQueryString);
+ 	default:
+ 		LOG("Error: unsupported interface\n");
+ 		return {};
+-- 
+2.43.0
+

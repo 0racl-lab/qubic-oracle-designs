@@ -1,0 +1,1332 @@
+From 1a61cdd63e63cf2516ebb6a1d06a219ce5493a60 Mon Sep 17 00:00:00 2001
+From: 0racl-lab <360770237+0racl-lab@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 14:13:44 +0000
+Subject: [PATCH] Add read_http service (interface 9)
+
+HttpRead phase 1: read ONE value from an approved public web API. There
+are no raw URLs: each source is a reviewed adapter in the service.
+Phase 1 serves only answers that can no longer change:
+  frankfurter/1   ECB reference rate for a closed UTC day (Frankfurter v2)
+  openmeteo_ar/1  ERA5 daily value at least 14 days old (Open-Meteo archive)
+
+Numbers are kept as the response text and scaled with exact decimal
+arithmetic (round half to even), never floating point. Every machine
+fetches twice (two hosts, or one host twice) and abstains unless both
+normalised documents are identical; any transport error, non-200/404
+status, redirect, oversized or unexpected response also abstains. Only a
+definitive "no value" from the source becomes NO_DATA, and a day that is
+not final yet is NOT_FINAL, decided before fetching.
+
+Hard-coded safety policy: GET only, https only, no redirects, hosts from
+code or operator env only, public addresses only, 256 KiB cap, per-host
+spacing. Stdlib-only Python with mock sources and an 81-check selftest.
+Node config, docker-compose and example_env register the slot (port 9011).
+Requires the matching qubic/core interface (HttpRead.h).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QHXGjDmZrd9FPHbGxTLoBt
+---
+ docker/docker-compose.yml                     |  15 +
+ example_env                                   |  13 +
+ libs/om_common/include/om_common/config.h     |   4 +
+ .../include/om_common/default_config.h        |   1 +
+ libs/om_common/src/config.cpp                 |  16 +
+ oracles/CMakeLists.txt                        |   1 +
+ oracles/read_http/CMakeLists.txt              |   4 +
+ oracles/read_http/README.md                   | 128 ++++
+ oracles/read_http/read_http_service.py        | 575 ++++++++++++++++++
+ oracles/read_http/test/live_check.py          |  55 ++
+ oracles/read_http/test/mock_sources.py        | 128 ++++
+ oracles/read_http/test/selftest.py            | 234 +++++++
+ 12 files changed, 1174 insertions(+)
+ create mode 100644 oracles/read_http/CMakeLists.txt
+ create mode 100644 oracles/read_http/README.md
+ create mode 100644 oracles/read_http/read_http_service.py
+ create mode 100755 oracles/read_http/test/live_check.py
+ create mode 100755 oracles/read_http/test/mock_sources.py
+ create mode 100755 oracles/read_http/test/selftest.py
+
+diff --git a/docker/docker-compose.yml b/docker/docker-compose.yml
+index 51ec491..42a42ee 100644
+--- a/docker/docker-compose.yml
++++ b/docker/docker-compose.yml
+@@ -132,6 +132,21 @@ services:
+     networks:
+       - oracle-net
+ 
++# Read HTTP Oracle service (one value from an approved public web API: ECB rates, ERA5 weather)
++  read-http-service:
++    image: oracle-machine:latest
++    container_name: read-http-service
++    volumes:
++      - ./logs:/opt/qubic/oracle-machine/logs
++    env_file:
++      - docker_local.env
++    user: "${HOST_UID}:${HOST_GID}"
++    # No published ports: the OM node reaches this service via the oracle-net service name.
++    restart: unless-stopped
++    command: ["read_http_service", "--log","/opt/qubic/oracle-machine/logs/read_http_service.log"]
++    networks:
++      - oracle-net
++
+ # Network config
+ networks:
+   oracle-net:
+diff --git a/example_env b/example_env
+index cdf5b80..b368c42 100644
+--- a/example_env
++++ b/example_env
+@@ -80,6 +80,19 @@ export READ_CONTENT_SERVICE_PORT=31850
+ export READ_EVM_TX_SERVICE_HOST=192.168.1.12
+ export READ_EVM_TX_SERVICE_PORT=31851
+ 
++# read_http Oracle Service (interface index 9): one value from an approved public web API (phase 1:
++# ECB reference rates via Frankfurter, Open-Meteo ERA5 daily archive). No raw URLs: sources are
++# reviewed adapters in the service. Python service: python3 oracles/read_http/read_http_service.py
++export READ_HTTP_SERVICE_HOST=192.168.1.13
++export READ_HTTP_SERVICE_PORT=31852
++# Optional: a second host per source (e.g. your own lineofflight/frankfurter); with one host the
++# service fetches it twice. Both fetches must agree or the service abstains.
++# export HTTP_READ_FRANKFURTER_HOSTS=https://api.frankfurter.dev,https://fx.example.org
++# export HTTP_READ_OPENMETEO_ARCHIVE_HOSTS=https://archive-api.open-meteo.com
++# Commercial Open-Meteo use needs your own key and the customer- host:
++# export HTTP_READ_OPENMETEO_ARCHIVE_HOSTS=https://customer-archive-api.open-meteo.com
++# export HTTP_READ_OPENMETEO_APIKEY=...
++
+ # Bob node RPC URL(s) the service reads transaction receipts from, comma-separated. Run your OWN
+ # bob; all configured bobs must return byte-identical receipts or the service abstains.
+ # The URL must include the /qubic RPC path (bob answers JSON-RPC only at POST /qubic).
+diff --git a/libs/om_common/include/om_common/config.h b/libs/om_common/include/om_common/config.h
+index a0657c7..2ac4d7a 100644
+--- a/libs/om_common/include/om_common/config.h
++++ b/libs/om_common/include/om_common/config.h
+@@ -17,6 +17,7 @@ constexpr const uint32_t READ_EVM_CALL_INTERFACE_INDEX = 5;
+ constexpr const uint32_t READ_UTXO_TX_INTERFACE_INDEX = 6;
+ constexpr const uint32_t READ_CONTENT_INTERFACE_INDEX = 7;
+ constexpr const uint32_t READ_EVM_TX_INTERFACE_INDEX = 8;
++constexpr const uint32_t READ_HTTP_INTERFACE_INDEX = 9;
+ constexpr const uint32_t MAX_ORACLE_INTERFACES_SUPPORT = 1024;
+ 
+ // ENVIRONMENT VARIABLE NAMES
+@@ -53,6 +54,9 @@ constexpr const char* READ_CONTENT_SERVICE_PORT = "READ_CONTENT_SERVICE_PORT";
+ 
+ constexpr const char* READ_EVM_TX_SERVICE_HOST = "READ_EVM_TX_SERVICE_HOST";
+ constexpr const char* READ_EVM_TX_SERVICE_PORT = "READ_EVM_TX_SERVICE_PORT";
++
++constexpr const char* READ_HTTP_SERVICE_HOST = "READ_HTTP_SERVICE_HOST";
++constexpr const char* READ_HTTP_SERVICE_PORT = "READ_HTTP_SERVICE_PORT";
+ } // namespace ConfigEnv
+ 
+ struct NodeEndpoint
+diff --git a/libs/om_common/include/om_common/default_config.h b/libs/om_common/include/om_common/default_config.h
+index d7e306d..0d79a9f 100644
+--- a/libs/om_common/include/om_common/default_config.h
++++ b/libs/om_common/include/om_common/default_config.h
+@@ -32,6 +32,7 @@ constexpr InterfaceDefault INTERFACES[] = {
+     {6, "ReadUtxoTx", "0.0.0.0", 9008},
+     {7, "ReadContent", "0.0.0.0", 9009},
+     {8, "ReadEvmTx", "0.0.0.0", 9010},
++    {9, "ReadHttp", "0.0.0.0", 9011},
+     // Add more interfaces here
+ };
+ constexpr uint32_t INTERFACE_COUNT = sizeof(INTERFACES) / sizeof(INTERFACES[0]);
+diff --git a/libs/om_common/src/config.cpp b/libs/om_common/src/config.cpp
+index a04ec88..b89d2df 100644
+--- a/libs/om_common/src/config.cpp
++++ b/libs/om_common/src/config.cpp
+@@ -226,6 +226,22 @@ void Config::loadFromEnv()
+         _interfaces.push_back(interfaceEndpoint);
+     }
+ 
++    // Read HTTP interface (index 9) - one value from an approved public web API
++    {
++        InterfaceEndpoint interfaceEndpoint;
++        interfaceEndpoint.interfaceIndex = READ_HTTP_INTERFACE_INDEX;
++        interfaceEndpoint.interfaceName = "ReadHttp";
++        getStr(
++            ConfigEnv::READ_HTTP_SERVICE_HOST,
++            ConfigDefaults::INTERFACES[interfaceEndpoint.interfaceIndex].host,
++            interfaceEndpoint.serviceHost);
++        getUint16(
++            ConfigEnv::READ_HTTP_SERVICE_PORT,
++            ConfigDefaults::INTERFACES[interfaceEndpoint.interfaceIndex].port,
++            interfaceEndpoint.servicePort);
++        _interfaces.push_back(interfaceEndpoint);
++    }
++
+     print();
+ 
+ }
+diff --git a/oracles/CMakeLists.txt b/oracles/CMakeLists.txt
+index 213487d..3399250 100644
+--- a/oracles/CMakeLists.txt
++++ b/oracles/CMakeLists.txt
+@@ -43,4 +43,5 @@ add_subdirectory(read_evm_call)
+ add_subdirectory(read_utxo_tx)
+ add_subdirectory(read_content)
+ add_subdirectory(read_evm_tx)
++add_subdirectory(read_http)
+ 
+diff --git a/oracles/read_http/CMakeLists.txt b/oracles/read_http/CMakeLists.txt
+new file mode 100644
+index 0000000..26e5739
+--- /dev/null
++++ b/oracles/read_http/CMakeLists.txt
+@@ -0,0 +1,4 @@
++# Python service - nothing to build; install the script as an executable named like the others.
++install(PROGRAMS read_http_service.py
++        DESTINATION bin
++        RENAME read_http_service)
+diff --git a/oracles/read_http/README.md b/oracles/read_http/README.md
+new file mode 100644
+index 0000000..8f3d5dc
+--- /dev/null
++++ b/oracles/read_http/README.md
+@@ -0,0 +1,128 @@
++# read_http oracle service
++
++**Public web API → Qubic** oracle, phase 1. Given a source, an endpoint, a day and a few validated
++parameters, it returns **one value** from an approved public API: a number scaled exactly, a short text
++or a boolean. There are no raw URLs. Each source is an adapter in `read_http_service.py`: reviewed code
++that knows one API, its parameters, its "no data" answer and its response shape.
++
++Implemented in Python (`read_http_service.py`, stdlib only). It listens on `READ_HTTP_SERVICE_PORT`
++and speaks the OM node <-> service protocol, like `read_evm_log`.
++
++## Sources (phase 1)
++
++Phase 1 only allows answers that can no longer change.
++
++| source id | endpoint | value | params | final when |
++|---|---:|---|---|---|
++| `frankfurter` | 1 | ECB reference rate (Frankfurter v2, `providers=ecb`) | base, quote (ECB currency codes, upper case) | the UTC day is over |
++| `openmeteo_ar` | 1 | ERA5 daily value (Open-Meteo archive, `models=era5`, GMT, metric units) | latitude, longitude (canonical decimals, up to 4 places), daily variable | the day is at least 14 days old |
++
++**Normalised documents.** The query's `field` picks one key from these:
++
++- `frankfurter/1`: `rate` (number), `date`, `base`, `quote` (text).
++- `openmeteo_ar/1`: `value` (number), `unit` (text), `date` (text), `latitude`, `longitude` (numbers: the grid cell the archive actually used).
++
++**Open-Meteo daily variables:**
++- `weather_code`
++- `temperature_2m_max`, `temperature_2m_min`, `apparent_temperature_max`, `apparent_temperature_min`
++- `precipitation_sum`, `rain_sum`, `snowfall_sum`, `precipitation_hours`
++- `sunshine_duration`, `daylight_duration`
++- `wind_speed_10m_max`, `wind_gusts_10m_max`, `wind_direction_10m_dominant`
++- `shortwave_radiation_sum`, `et0_fao_evapotranspiration`
++
++**Licences.** Frankfurter is free, needs no key and can be self-hosted (`lineofflight/frankfurter`). Open-Meteo's free API is **non-commercial**: operators serving commercial contracts need their own Open-Meteo subscription (`HTTP_READ_OPENMETEO_APIKEY` with a `customer-archive-api` host). Using a key doesn't change the answer.
++
++## Wire format
++
++### Query: 256 bytes (`HttpRead::OracleQuery`)
++
++| offset | size | field | notes |
++|---:|---:|---|---|
++| 0 | 32 | `source` | ASCII id `[a-z0-9_]`, zero-padded |
++| 32 | 8 | `endpoint` | uint64 LE |
++| 40 | 8 | `timestamp` | QPI `DateAndTime`; daily endpoints need the time part all zero |
++| 48 | 128 | `params` | 4 × 32 bytes, printable ASCII without spaces, zero-padded, no gaps |
++| 176 | 64 | `field` | key path `a.b`, zero-padded |
++| 240 | 8 | `valueType` | 1 decimal, 2 text, 3 boolean |
++| 248 | 8 | `decimals` | decimal: 0–18; otherwise 0 |
++
++### Reply: 160 bytes (`HttpRead::OracleReply`)
++
++| offset | size | field | notes |
++|---:|---:|---|---|
++| 0 | 8 | `code` | result code |
++| 8 | 8 | `valueType` | copied from the query |
++| 16 | 8 | `intValue` | decimal: the number × 10^decimals, rounded half to even; boolean: 1/0 |
++| 24 | 8 | `textLen` | 0–128 |
++| 32 | 128 | `text` | UTF-8, zero-padded |
++
++On any non-zero `code`, **every other field is zero**.
++
++## Result codes
++
++| code | name | meaning |
++|---:|---|---|
++| 0 | `SUCCESS` | value returned |
++| 1 | `BAD_QUERY` | malformed query, or parameters fail the endpoint's validation |
++| 2 | `SOURCE_UNSUPPORTED` | unknown source or endpoint (including `feedreg`, which is phase 4) |
++| 3 | `NO_DATA` | the source definitively has no value (ECB holiday, archive `null`, HTTP 404) |
++| 4 | `NOT_FINAL` | the day isn't closed yet, or is too recent for ERA5 (retriable) |
++| 5 | `NO_FIELD` | `field` isn't in the normalised document |
++| 6 | `TYPE_MISMATCH` | the field isn't of the requested type |
++| 7 | `VALUE_TOO_LARGE` | scaled number outside sint64, or text over 128 bytes |
++
++**When it abstains instead.** The service returns the oracle error flag and commits nothing when:
++- a transport error, an HTTP status other than 200 or 404, or a redirect occurs;
++- the response is malformed or too large;
++- the response has an unexpected shape;
++- the two fetches disagree.
++
++This way it never records an answer other machines couldn't reproduce.
++
++## How it stays deterministic
++
++- **Numbers come from the response text.** They are parsed as exact decimals, never as floats. `1.0956` and `1.09560` are the same number.
++- **Two fetches per machine.** The service reads from two hosts (or one host twice), and both normalised documents must be identical. Noise in the response, such as `generationtime_ms`, never reaches the normalised document.
++- **Everything that shapes the request is fixed in code:** the provider (`ecb`), the weather model (`era5`), the time zone and the units.
++- **Finality decides before fetching.** A day that isn't final answers `NOT_FINAL` from the clock alone. Machines straddling midnight UTC may split between `NOT_FINAL` and an answer; the query then times out without a quorum, like EvmLogRead at the finality boundary.
++
++## Safety policy
++
++This is hard-coded, and nothing in a query can change it:
++- GET only, `https` only, no redirects.
++- Hosts come from this file or the operator's env, never from a query.
++- Every host must resolve to public addresses only.
++- Responses are capped at 256 KiB.
++- Requests to each host are spaced by a minimum interval.
++
++## Config knobs
++
++| env var | purpose |
++|---|---|
++| `READ_HTTP_SERVICE_HOST/PORT` | where the OM node reaches this service (default port 9011, slot 9) |
++| `HTTP_READ_FRANKFURTER_HOSTS` | comma-separated base URLs (default `https://api.frankfurter.dev`) |
++| `HTTP_READ_OPENMETEO_ARCHIVE_HOSTS` | comma-separated base URLs (default `https://archive-api.open-meteo.com`) |
++| `HTTP_READ_OPENMETEO_APIKEY` | optional commercial key; never logged |
++| `HTTP_READ_TIMEOUT_S` | per-request timeout (default 15) |
++| `HTTP_READ_MIN_INTERVAL_MS` | per-host spacing (default 250) |
++| `HTTP_READ_ALLOW_LOCAL_HOSTS` | **tests only:** allow `http://` and private addresses |
++
++## Tests
++
++```sh
++for a in "--port 19045" "--port 19046 --alt" "--port 19047 --tamper" "--port 19048 --broken" "--port 19049 --redirect"; do
++  python3 test/mock_sources.py $a & done
++python3 test/selftest.py          # 81 checks
++python3 test/live_check.py frankfurter 2024-01-02 EUR USD             # one real query, nothing sent to Qubic
++python3 test/live_check.py openmeteo_ar 2024-06-01 51.5074 -0.1278 precipitation_sum
++```
++
++The selftest covers:
++- both adapters, exact scaling and half-to-even rounding;
++- every result code and 14 kinds of malformed query;
++- abstaining on a lying, failing or redirecting host;
++- the address and scheme policy;
++- identical reply bytes from two machines whose hosts format numbers differently;
++- the TCP framing.
++
++21 deliberately planted bugs (rounding, the agreement check, redirects, finality, address checks, and more) each make it fail.
+diff --git a/oracles/read_http/read_http_service.py b/oracles/read_http/read_http_service.py
+new file mode 100644
+index 0000000..ce2ddbd
+--- /dev/null
++++ b/oracles/read_http/read_http_service.py
+@@ -0,0 +1,575 @@
++#!/usr/bin/env python3
++"""read_http oracle service (interface index 9): read ONE value from an approved public web API.
++
++Query 256B: source id 32B | endpoint u64 | timestamp u64 (QPI DateAndTime) | params 4 x 32B | field 64B |
++            valueType u64 | decimals u64.
++Reply 160B: code u64 | valueType u64 | intValue s64 | textLen u64 | text 128B.
++
++There are no raw URLs. A query names a source and an endpoint, and each (source, endpoint) is an
++adapter in this file: reviewed code that knows exactly one API, validates the parameters, builds the
++request, and normalises the response into a small flat document. The query's `field` picks one value
++from that document and `valueType` says how to return it.
++
++Phase 1 (see designs/http-read.md in qubic-oracle-designs) allows only answers that can no longer
++change:
++  frankfurter  endpoint 1  ECB reference rate for a CLOSED day         params: base, quote
++  openmeteo_ar endpoint 1  ERA5 daily weather value, >= 14 days old     params: latitude, longitude, variable
++
++Determinism:
++  * numbers are kept as the response TEXT and scaled with exact decimal arithmetic (round half to even),
++    never through floating point;
++  * every machine fetches twice, from two configured hosts where there are two (otherwise the same host
++    twice), and abstains unless both normalised documents are identical;
++  * a timeout, an HTTP error other than a definitive 404, a redirect, an oversized or malformed
++    response, or anything unexpected makes the machine abstain (oracle error flag, nothing committed);
++  * only a definitive "no value for this day" from the source becomes RESULT_NO_DATA, and a day that
++    is not over yet (or too recent for the weather archive) is RESULT_NOT_FINAL (retriable).
++On any non-zero code all other reply fields are zero.
++
++Safety policy (hard-coded; nothing in a query can change it): GET only, https only, no redirects,
++hosts come from this file or the operator's own config (never from a query), every host must resolve to
++public addresses, 256 KiB response cap, a per-host minimum interval between requests.
++
++Speaks the OM node <-> service protocol of oracles/core/base_oracle_service.cpp (same framing as
++read_evm_log):
++  query:  header 8B (size LE24 | type=190 | dejavu u32) | OracleMachineQuery 16B | payload 256B
++  reply:  header 8B (size LE24 | type=191 | dejavu=0)   | OracleMachineReply 16B | payload 160B
++
++Env: READ_HTTP_SERVICE_PORT             (default 9011)
++     HTTP_READ_FRANKFURTER_HOSTS        comma-separated base URLs (default https://api.frankfurter.dev);
++                                        a self-hosted Frankfurter (lineofflight/frankfurter) is a good second
++     HTTP_READ_OPENMETEO_ARCHIVE_HOSTS  comma-separated base URLs (default https://archive-api.open-meteo.com)
++     HTTP_READ_OPENMETEO_APIKEY         optional commercial key (used with a customer-archive-api host);
++                                        never logged, never changes the answer
++     HTTP_READ_TIMEOUT_S                per-request timeout (default 15)
++     HTTP_READ_MIN_INTERVAL_MS          per-host spacing between requests (default 250)
++     HTTP_READ_ALLOW_LOCAL_HOSTS        TESTS ONLY: allow http:// and private addresses (mock sources)
++"""
++
++import datetime
++import ipaddress
++import json
++import os
++import re
++import signal
++import socket
++import socketserver
++import struct
++import sys
++import threading
++import time
++import urllib.error
++import urllib.parse
++import urllib.request
++from decimal import Decimal, Context, ROUND_HALF_EVEN, InvalidOperation
++
++QUERY_SIZE = 256
++REPLY_SIZE = 160
++TEXT_CAPACITY = 128
++OM_QUERY_TYPE = 190
++OM_REPLY_TYPE = 191
++SOCKET_TIMEOUT_S = 600  # mirrors core's BaseOracleService::TIME_OUT_MS
++MAX_FRAME_BYTES = 4096  # larger frame means corrupt framing, not an unrelated message
++MAX_RESPONSE_BYTES = 256 * 1024
++
++# Mirrors OI::HttpRead
++VT_DECIMAL, VT_TEXT, VT_BOOLEAN = 1, 2, 3
++MAX_DECIMALS = 18
++SUCCESS = 0
++BAD_QUERY = 1
++SOURCE_UNSUPPORTED = 2
++NO_DATA = 3
++NOT_FINAL = 4
++NO_FIELD = 5
++TYPE_MISMATCH = 6
++VALUE_TOO_LARGE = 7
++
++# Oracle error flags (mirror core's network_messages/common_def.h)
++NO_ERROR = 0x0
++ORACLE_UNAVAIL = 0x2
++INVALID_ARG = 0x10
++
++INTERFACE_INDEX = 9
++
++SINT64_MIN, SINT64_MAX = -(1 << 63), (1 << 63) - 1
++SOURCE_RE = re.compile(rb"[a-z0-9_]{1,32}")
++PARAM_RE = re.compile(rb"[\x21-\x7e]{1,32}")          # printable, no spaces
++FIELD_RE = re.compile(rb"[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)*")
++
++
++class Abstain(Exception):
++    """A source failed, disagreed with itself, or answered in an unexpected shape: commit nothing."""
++
++
++class Num:
++    """A JSON number kept as exact decimal text (never a float)."""
++    __slots__ = ("d",)
++
++    def __init__(self, text):
++        try:
++            self.d = Decimal(text)
++        except InvalidOperation as e:
++            raise ValueError(text) from e
++        if not self.d.is_finite():
++            raise ValueError(text)
++
++    def __eq__(self, other):
++        return isinstance(other, Num) and self.d == other.d
++
++    def __hash__(self):
++        return hash(self.d)
++
++    def __repr__(self):
++        return f"Num({self.d})"
++
++
++def _no_duplicates(pairs):
++    out = {}
++    for k, v in pairs:
++        if k in out:
++            raise ValueError(f"duplicate key {k!r}")
++        out[k] = v
++    return out
++
++
++def _no_constants(name):
++    raise ValueError(f"{name} is not JSON")
++
++
++def parse_json(body):
++    """Strict JSON, numbers as exact Num. Raises Abstain on anything malformed."""
++    try:
++        return json.loads(body.decode("utf-8"), parse_int=Num, parse_float=Num, parse_constant=_no_constants,
++                          object_pairs_hook=_no_duplicates)
++    except (UnicodeDecodeError, ValueError, RecursionError) as e:
++        raise Abstain(f"malformed JSON: {e}") from e
++
++
++# ----------------------------------------------------------------------------- fetching (safety policy)
++
++class _NoRedirect(urllib.request.HTTPRedirectHandler):
++    def redirect_request(self, req, fp, code, msg, headers, newurl):
++        raise Abstain(f"redirect to {newurl} refused")
++
++
++_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
++_last_request = {}
++_last_lock = threading.Lock()
++
++
++def _check_host(url, allow_local):
++    parts = urllib.parse.urlsplit(url)
++    if parts.scheme != "https" and not (allow_local and parts.scheme == "http"):
++        raise Abstain(f"refusing non-https URL {parts.scheme}://{parts.hostname}")
++    if parts.username or parts.password or not parts.hostname:
++        raise Abstain("refusing URL with credentials or no host")
++    if allow_local:
++        return parts.hostname
++    try:
++        infos = socket.getaddrinfo(parts.hostname, parts.port or 443, proto=socket.IPPROTO_TCP)
++    except OSError as e:
++        raise Abstain(f"cannot resolve {parts.hostname}: {e}") from e
++    for info in infos:
++        if not ipaddress.ip_address(info[4][0].split("%")[0]).is_global:
++            raise Abstain(f"{parts.hostname} resolves to a non-public address")
++    return parts.hostname
++
++
++def _space(host, min_interval):
++    """Per-host minimum spacing between requests (a simple rate limit)."""
++    while True:
++        with _last_lock:
++            now = time.monotonic()
++            wait = _last_request.get(host, 0.0) + min_interval - now
++            if wait <= 0:
++                _last_request[host] = now
++                return
++        time.sleep(wait)
++
++
++def http_get_json(config, url):
++    """("json", value) | ("absent", reason) for a definitive 404. Raises Abstain on anything else."""
++    host = _check_host(url, config["allow_local"])
++    _space(host, config["min_interval"])
++    req = urllib.request.Request(url, method="GET", headers={
++        "Accept": "application/json", "User-Agent": "qubic-oracle-machine/read_http"})
++    try:
++        with _opener.open(req, timeout=config["timeout"]) as resp:
++            if resp.status != 200:
++                raise Abstain(f"HTTP {resp.status}")
++            body = resp.read(MAX_RESPONSE_BYTES + 1)
++            if len(body) > MAX_RESPONSE_BYTES:
++                raise Abstain("response larger than the cap")
++            return "json", parse_json(body)
++    except urllib.error.HTTPError as e:
++        if e.code == 404:
++            return "absent", "HTTP 404"
++        raise Abstain(f"HTTP {e.code}") from e
++    except Abstain:
++        raise
++    except Exception as e:  # timeout, refused, DNS, TLS, truncated body
++        raise Abstain(f"{type(e).__name__}: {e}") from e
++
++
++def fetch_twice(config, hosts, path_and_query, normalise):
++    """Fetch from two hosts (or one host twice) and require identical normalised results.
++    normalise(status, value) returns a dict, or an int result code (e.g. NO_DATA), or raises Abstain."""
++    if not hosts:
++        raise Abstain("no hosts configured for this source")
++    pair = hosts[:2] if len(hosts) >= 2 else [hosts[0], hosts[0]]
++    results = []
++    for base in pair:
++        status, value = http_get_json(config, base + path_and_query)
++        results.append(normalise(status, value))
++    if results[0] != results[1]:
++        raise Abstain("the two fetches disagree")
++    return results[0]
++
++
++# ----------------------------------------------------------------------------- adapters
++
++ECB_CURRENCIES = frozenset(
++    "AUD BGN BRL CAD CHF CNY CZK DKK EUR GBP HKD HUF IDR ILS INR ISK JPY KRW MXN MYR NOK NZD PHP PLN "
++    "RON SEK SGD THB TRY USD ZAR".split())
++
++OPENMETEO_DAILY = frozenset((
++    "weather_code", "temperature_2m_max", "temperature_2m_min", "apparent_temperature_max",
++    "apparent_temperature_min", "precipitation_sum", "rain_sum", "snowfall_sum", "precipitation_hours",
++    "sunshine_duration", "daylight_duration", "wind_speed_10m_max", "wind_gusts_10m_max",
++    "wind_direction_10m_dominant", "shortwave_radiation_sum", "et0_fao_evapotranspiration"))
++OPENMETEO_LAG_DAYS = 14                 # ERA5 lands ~5 days late; leave room for it to settle
++OPENMETEO_FIRST_DAY = datetime.date(1940, 1, 1)
++COORD_RE = re.compile(r"-?(0|[1-9][0-9]{0,2})(\.[0-9]{0,3}[1-9])?")
++
++
++def _coord(text, limit):
++    """Canonical decimal coordinate (no '+', no leading zeros, no trailing zeros, no -0), or None."""
++    if not COORD_RE.fullmatch(text) or text in ("-0",):
++        return None
++    if abs(Decimal(text)) > limit:
++        return None
++    return text
++
++
++class Frankfurter:
++    source_id = "frankfurter"
++    hosts_env, default_hosts = "HTTP_READ_FRANKFURTER_HOSTS", ["https://api.frankfurter.dev"]
++
++    def endpoints(self):
++        return {1: self.reference_rate}
++
++    # endpoint 1: ECB reference rate for a closed UTC day. params: [base, quote] (ECB currency codes)
++    def reference_rate(self, config, params, day, today):
++        if len(params) != 2:
++            return BAD_QUERY
++        base, quote = params
++        if base not in ECB_CURRENCIES or quote not in ECB_CURRENCIES or base == quote:
++            return BAD_QUERY
++        if day >= today:
++            return NOT_FINAL
++        d = day.isoformat()
++        q = urllib.parse.urlencode({"providers": "ecb", "date": d, "base": base, "quotes": quote})
++
++        def normalise(status, doc):
++            if status == "absent":
++                return NO_DATA
++            if not isinstance(doc, list):
++                raise Abstain("unexpected response shape")
++            rows = [r for r in doc if isinstance(r, dict) and r.get("date") == d
++                    and r.get("base") == base and r.get("quote") == quote]
++            if not rows:
++                return NO_DATA                  # weekend, holiday, or no ECB rate that day
++            if len(rows) > 1 or not isinstance(rows[0].get("rate"), Num) or rows[0]["rate"].d <= 0:
++                raise Abstain("unexpected rate rows")
++            return {"rate": rows[0]["rate"], "date": d, "base": base, "quote": quote}
++
++        return fetch_twice(config, config["hosts"][self.source_id], "/v2/rates?" + q, normalise)
++
++
++class OpenMeteoArchive:
++    source_id = "openmeteo_ar"
++    hosts_env, default_hosts = "HTTP_READ_OPENMETEO_ARCHIVE_HOSTS", ["https://archive-api.open-meteo.com"]
++
++    def endpoints(self):
++        return {1: self.daily_value}
++
++    # endpoint 1: one ERA5 daily value. params: [latitude, longitude, variable]
++    def daily_value(self, config, params, day, today):
++        if len(params) != 3:
++            return BAD_QUERY
++        lat, lon = _coord(params[0], 90), _coord(params[1], 180)
++        var = params[2]
++        if lat is None or lon is None or var not in OPENMETEO_DAILY:
++            return BAD_QUERY
++        if day < OPENMETEO_FIRST_DAY:
++            return NO_DATA
++        if day > today - datetime.timedelta(days=OPENMETEO_LAG_DAYS):
++            return NOT_FINAL
++        d = day.isoformat()
++        q = {"latitude": lat, "longitude": lon, "start_date": d, "end_date": d, "daily": var,
++             "timezone": "GMT", "models": "era5", "cell_selection": "land", "temperature_unit": "celsius",
++             "wind_speed_unit": "kmh", "precipitation_unit": "mm"}
++        if config.get("openmeteo_apikey"):
++            q["apikey"] = config["openmeteo_apikey"]
++
++        def normalise(status, doc):
++            if status == "absent" or not isinstance(doc, dict):
++                raise Abstain("unexpected response")
++            daily, units = doc.get("daily"), doc.get("daily_units")
++            if not isinstance(daily, dict) or not isinstance(units, dict):
++                raise Abstain("no daily block")
++            times, values = daily.get("time"), daily.get(var)
++            if times != [d] or not isinstance(values, list) or len(values) != 1:
++                raise Abstain("unexpected daily rows")
++            if values[0] is None:
++                return NO_DATA                  # the archive has no value for that cell and day
++            if not isinstance(values[0], Num) or not isinstance(units.get(var), str):
++                raise Abstain("unexpected value type")
++            if not isinstance(doc.get("latitude"), Num) or not isinstance(doc.get("longitude"), Num):
++                raise Abstain("no grid coordinates")
++            return {"value": values[0], "unit": units[var], "date": d,
++                    "latitude": doc["latitude"], "longitude": doc["longitude"]}
++
++        return fetch_twice(config, config["hosts"][self.source_id],
++                           "/v1/archive?" + urllib.parse.urlencode(q), normalise)
++
++
++ADAPTERS = {a.source_id: a for a in (Frankfurter(), OpenMeteoArchive())}
++# "feedreg" (FeedRegistry feeds) is phase 4 and needs the registry contract: unsupported here.
++
++
++def load_config():
++    def split(name, default):
++        raw = os.environ.get(name)
++        hosts = [u.strip().rstrip("/") for u in raw.split(",") if u.strip()] if raw else list(default)
++        return hosts
++    return {
++        "hosts": {a.source_id: split(a.hosts_env, a.default_hosts) for a in ADAPTERS.values()},
++        "openmeteo_apikey": os.environ.get("HTTP_READ_OPENMETEO_APIKEY", ""),
++        "timeout": float(os.environ.get("HTTP_READ_TIMEOUT_S", "15")),
++        "min_interval": float(os.environ.get("HTTP_READ_MIN_INTERVAL_MS", "250")) / 1000.0,
++        "allow_local": os.environ.get("HTTP_READ_ALLOW_LOCAL_HOSTS") == "1",
++    }
++
++
++# ----------------------------------------------------------------------------- query handling
++
++def _cstr(raw, pattern, allow_empty=True):
++    """Zero-padded ASCII field -> str, or None if it doesn't match / has bytes after the padding."""
++    n = raw.find(b"\0")
++    n = len(raw) if n < 0 else n
++    text, tail = raw[:n], raw[n:]
++    if tail != bytes(len(tail)):
++        return None
++    if not text:
++        return "" if allow_empty else None
++    return text.decode("ascii") if pattern.fullmatch(text) else None
++
++
++def decode_day(value):
++    """QPI DateAndTime -> date, for daily endpoints: the time part must be all zero."""
++    year, month, day = value >> 46, (value >> 42) & 0xF, (value >> 37) & 0x1F
++    if value & ((1 << 37) - 1):
++        return None
++    try:
++        return datetime.date(year, month, day)
++    except ValueError:
++        return None
++
++
++def encode_day(d):
++    return (d.year << 46) | (d.month << 42) | (d.day << 37)
++
++
++def parse_query(payload):
++    """Validated fields, or None if malformed (RESULT_BAD_QUERY)."""
++    source, endpoint, ts, params_raw, field, vtype, decimals = struct.unpack("<32sQQ128s64sQQ", payload)
++    src = _cstr(source, SOURCE_RE, allow_empty=False)
++    fld = _cstr(field, FIELD_RE, allow_empty=False)
++    if src is None or fld is None:
++        return None
++    params, ended = [], False
++    for i in range(4):
++        p = _cstr(params_raw[32 * i:32 * i + 32], PARAM_RE)
++        if p is None or (ended and p):
++            return None                         # bad characters, or a gap before a later parameter
++        if p:
++            params.append(p)
++        else:
++            ended = True
++    if vtype == VT_DECIMAL:
++        if decimals > MAX_DECIMALS:
++            return None
++    elif vtype in (VT_TEXT, VT_BOOLEAN):
++        if decimals:
++            return None
++    else:
++        return None
++    day = decode_day(ts)
++    if day is None:
++        return None
++    return {"source": src, "endpoint": endpoint, "day": day, "params": params, "field": fld,
++            "vtype": vtype, "decimals": decimals}
++
++
++def code_reply(code):
++    return struct.pack("<Q", code) + bytes(REPLY_SIZE - 8)
++
++
++def scale(num, decimals):
++    """Exact decimal * 10^decimals, rounded half to even. None if outside sint64."""
++    ctx = Context(prec=80, rounding=ROUND_HALF_EVEN)
++    v = ctx.multiply(num.d, Decimal(10) ** decimals).to_integral_value(rounding=ROUND_HALF_EVEN, context=ctx)
++    i = int(v)
++    return i if SINT64_MIN <= i <= SINT64_MAX else None
++
++
++def pick(doc, path):
++    node = doc
++    for seg in path.split("."):
++        if not isinstance(node, dict) or seg not in node:
++            return False, None
++        node = node[seg]
++    return True, node
++
++
++def encode_value(value, vtype, decimals):
++    """(code, reply bytes)."""
++    int_value, text = 0, b""
++    if vtype == VT_DECIMAL:
++        if not isinstance(value, Num):
++            return TYPE_MISMATCH, None
++        int_value = scale(value, decimals)
++        if int_value is None:
++            return VALUE_TOO_LARGE, None
++    elif vtype == VT_TEXT:
++        if not isinstance(value, str):
++            return TYPE_MISMATCH, None
++        text = value.encode("utf-8")
++        if len(text) > TEXT_CAPACITY:
++            return VALUE_TOO_LARGE, None
++    else:
++        if not isinstance(value, bool):
++            return TYPE_MISMATCH, None
++        int_value = 1 if value else 0
++    reply = struct.pack("<QQqQ", SUCCESS, vtype, int_value, len(text)) + text + bytes(TEXT_CAPACITY - len(text))
++    assert len(reply) == REPLY_SIZE
++    return SUCCESS, reply
++
++
++def handle_query(config, payload, today=None):
++    """256B query payload -> (errorFlags, 160B reply payload). Abstains via non-zero flags.
++    `today` (UTC date) is only passed in by tests; the service uses the machine's clock."""
++    if len(payload) != QUERY_SIZE:
++        return INVALID_ARG, bytes(REPLY_SIZE)
++    q = parse_query(payload)
++    if q is None:
++        return NO_ERROR, code_reply(BAD_QUERY)
++    adapter = ADAPTERS.get(q["source"])
++    endpoint = adapter.endpoints().get(q["endpoint"]) if adapter else None
++    if endpoint is None:
++        return NO_ERROR, code_reply(SOURCE_UNSUPPORTED)
++    today = today or datetime.datetime.now(datetime.timezone.utc).date()
++    try:
++        doc = endpoint(config, q["params"], q["day"], today)
++    except Abstain as e:
++        print(f"[ReadHttp] abstain ({q['source']}/{q['endpoint']}): {e}", file=sys.stderr)
++        return ORACLE_UNAVAIL, bytes(REPLY_SIZE)
++    if isinstance(doc, int):
++        return NO_ERROR, code_reply(doc)
++    found, value = pick(doc, q["field"])
++    if not found:
++        return NO_ERROR, code_reply(NO_FIELD)
++    code, reply = encode_value(value, q["vtype"], q["decimals"])
++    return NO_ERROR, (reply if code == SUCCESS else code_reply(code))
++
++
++# ----------------------------------------------------------------------------- OM node protocol
++
++def recv_exact(sock, n):
++    buf = b""
++    while len(buf) < n:
++        chunk = sock.recv(n - len(buf))
++        if not chunk:
++            return None
++        buf += chunk
++    return buf
++
++
++class Handler(socketserver.BaseRequestHandler):
++    def setup(self):
++        self.request.settimeout(SOCKET_TIMEOUT_S)
++
++    def handle(self):
++        try:
++            self.serve()
++        except socket.timeout:
++            return  # idle too long; the node reconnects
++
++    def serve(self):
++        while True:
++            header = recv_exact(self.request, 8)
++            if header is None:
++                return
++            size = header[0] | (header[1] << 8) | (header[2] << 16)
++            msg_type = header[3]
++            if size < 8 or size > MAX_FRAME_BYTES:
++                return  # corrupt framing: cannot resync, drop the connection
++            body = recv_exact(self.request, size - 8)
++            if body is None:
++                return
++            if msg_type != OM_QUERY_TYPE or len(body) != 16 + QUERY_SIZE:
++                continue  # skip unrelated frames
++            query_id, interface_index = struct.unpack("<QI", body[:12])
++            if interface_index != INTERFACE_INDEX:
++                continue  # not our interface (misrouted config)
++            try:
++                flags, reply_payload = handle_query(self.server.config, body[16:])
++            except Exception as e:  # structural backstop: never kill the OM connection
++                print(f"[ReadHttp] abstain (unexpected): {e}", file=sys.stderr)
++                flags, reply_payload = ORACLE_UNAVAIL, bytes(REPLY_SIZE)
++
++            reply_size = 8 + 16 + REPLY_SIZE
++            packet = bytes([reply_size & 0xFF, (reply_size >> 8) & 0xFF,
++                            (reply_size >> 16) & 0xFF, OM_REPLY_TYPE]) + bytes(4)
++            packet += struct.pack("<QH6x", query_id, flags)
++            packet += reply_payload
++            self.request.sendall(packet)
++
++
++class Server(socketserver.ThreadingTCPServer):
++    allow_reuse_address = True
++    daemon_threads = True
++
++
++def main():
++    args = sys.argv[1:]
++    if args[:1] == ["--log"] and len(args) == 2:
++        log = open(args[1], "a", buffering=1)
++        sys.stdout = sys.stderr = log
++    elif args:
++        print(f"usage: {sys.argv[0]} [--log FILE]")
++        return 0 if args[:1] == ["--help"] else 1
++
++    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
++    config = load_config()
++    port = int(os.environ.get("READ_HTTP_SERVICE_PORT", "9011"))
++    for src, hosts in config["hosts"].items():
++        print(f"[ReadHttp] {src}: {len(hosts)} host(s)" + ("" if len(hosts) >= 2 else ", fetched twice"))
++    if config["allow_local"]:
++        print("[ReadHttp] WARNING: HTTP_READ_ALLOW_LOCAL_HOSTS=1 (test mode: http and private addresses allowed)")
++    server = Server(("0.0.0.0", port), Handler)
++    server.config = config
++    print(f"[ReadHttp] listening on {port}")
++    try:
++        server.serve_forever()
++    except KeyboardInterrupt:
++        pass
++    finally:
++        server.server_close()
++        print("[ReadHttp] shutdown")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/oracles/read_http/test/live_check.py b/oracles/read_http/test/live_check.py
+new file mode 100755
+index 0000000..6a61053
+--- /dev/null
++++ b/oracles/read_http/test/live_check.py
+@@ -0,0 +1,55 @@
++#!/usr/bin/env python3
++"""Run one real HttpRead query through the service logic against the live sources. Nothing is sent to Qubic.
++
++    python3 test/live_check.py frankfurter 2024-01-02 EUR USD [--decimals 6]
++    python3 test/live_check.py openmeteo_ar 2024-06-01 51.5074 -0.1278 precipitation_sum [--field unit --text]
++
++Hosts come from HTTP_READ_FRANKFURTER_HOSTS / HTTP_READ_OPENMETEO_ARCHIVE_HOSTS, or the public defaults.
++"""
++
++import argparse
++import datetime
++import os
++import struct
++import sys
++
++sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
++import read_http_service as svc
++
++NAMES = {0: "SUCCESS", 1: "BAD_QUERY", 2: "SOURCE_UNSUPPORTED", 3: "NO_DATA", 4: "NOT_FINAL", 5: "NO_FIELD",
++         6: "TYPE_MISMATCH", 7: "VALUE_TOO_LARGE"}
++DEFAULT_FIELD = {"frankfurter": "rate", "openmeteo_ar": "value"}
++
++
++def main():
++    p = argparse.ArgumentParser()
++    p.add_argument("source")
++    p.add_argument("day", type=datetime.date.fromisoformat)
++    p.add_argument("params", nargs="*")
++    p.add_argument("--endpoint", type=int, default=1)
++    p.add_argument("--field")
++    p.add_argument("--decimals", type=int, default=6)
++    p.add_argument("--text", action="store_true", help="return the field as text")
++    a = p.parse_args()
++
++    vtype, decimals = (svc.VT_TEXT, 0) if a.text else (svc.VT_DECIMAL, a.decimals)
++    field = a.field or DEFAULT_FIELD.get(a.source, "value")
++    payload = struct.pack("<32sQQ128s64sQQ", a.source.encode().ljust(32, b"\0"), a.endpoint, svc.encode_day(a.day),
++                          b"".join(x.encode().ljust(32, b"\0") for x in a.params).ljust(128, b"\0"),
++                          field.encode().ljust(64, b"\0"), vtype, decimals)
++    flags, reply = svc.handle_query(svc.load_config(), payload)
++    if flags:
++        print(f"abstained (flags 0x{flags:x}); see the reason above")
++        return 1
++    code, vt, iv, tlen = struct.unpack("<QQqQ", reply[:32])
++    print(f"code     {code} {NAMES.get(code, '?')}")
++    if code == 0:
++        if vt == svc.VT_TEXT:
++            print(f"text     {reply[32:32 + tlen].decode('utf-8')!r}")
++        else:
++            print(f"intValue {iv}  (= {iv / 10 ** decimals:g} at {decimals} decimals)")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/oracles/read_http/test/mock_sources.py b/oracles/read_http/test/mock_sources.py
+new file mode 100755
+index 0000000..d148f18
+--- /dev/null
++++ b/oracles/read_http/test/mock_sources.py
+@@ -0,0 +1,128 @@
++#!/usr/bin/env python3
++"""Mock Frankfurter (v2 /rates) and Open-Meteo archive (/v1/archive) for the read_http selftest.
++
++Modes:
++  (default)   honest answers from recorded data
++  --alt       honest, but numbers written differently (1.09560 instead of 1.0956): must still agree
++  --tamper    a lying mirror: rates and weather values are slightly off
++  --broken    HTTP 502 for everything (a failing host)
++  --redirect  302 to another host for everything (must be refused)
++
++Usage: mock_sources.py --port 19045 [--alt | --tamper | --broken | --redirect]
++"""
++
++import argparse
++import http.server
++import json
++import urllib.parse
++
++# (date, base, quote) -> rate text, as the ECB published it
++RATES = {
++    ("2024-01-02", "EUR", "USD"): "1.0956",
++    ("2024-01-02", "EUR", "JPY"): "155.68",
++    ("2024-01-03", "EUR", "GBP"): "0.865185",   # half-even tests: ...5 rounds to even
++    ("2024-01-04", "EUR", "GBP"): "0.865175",
++    ("2023-12-29", "EUR", "USD"): "1.105",
++}
++# a broken source that repeats its row (must not be trusted)
++DUPLICATED = {"2024-01-08"}
++RATES[("2024-01-08", "EUR", "USD")] = "1.0950"
++# days on which the source answers with an HTTP status instead of rows
++STATUS_DAYS = {"2024-01-09": 400, "2024-01-10": 404}
++# Frankfurter answers a holiday with the last working day's row
++HOLIDAY_FALLBACK = {"2024-01-01": "2023-12-29"}
++
++# (lat, lon, date, variable) -> (value text or None, unit)
++WEATHER = {
++    ("51.5074", "-0.1278", "2024-06-01", "precipitation_sum"): ("3.2", "mm"),
++    ("51.5074", "-0.1278", "2024-06-01", "temperature_2m_max"): ("21.4", "°C"),
++    ("51.5074", "-0.1278", "2024-06-02", "precipitation_sum"): (None, "mm"),
++    # an over-long unit string, to exercise the 128-byte text cap
++    ("51.5074", "-0.1278", "2024-06-01", "wind_direction_10m_dominant"): ("225", "degrees " * 17),
++}
++GRID = {("51.5074", "-0.1278"): ("51.5", "-0.125")}
++PINNED = {"timezone": "GMT", "models": "era5", "cell_selection": "land", "temperature_unit": "celsius",
++          "wind_speed_unit": "kmh", "precipitation_unit": "mm"}
++
++
++def num(text, mode):
++    if mode == "tamper":
++        return text[:-1] + str((int(text[-1]) + 1) % 10)
++    if mode == "alt" and "." in text:
++        return text + "0"
++    return text
++
++
++class Handler(http.server.BaseHTTPRequestHandler):
++    def log_message(self, fmt, *args):  # quiet
++        pass
++
++    def send(self, status, body=b"", ctype="application/json"):
++        self.send_response(status)
++        self.send_header("Content-Type", ctype)
++        self.send_header("Content-Length", str(len(body)))
++        self.end_headers()
++        self.wfile.write(body)
++
++    def do_GET(self):
++        mode = self.server.mode
++        if mode == "broken":
++            return self.send(502, b"bad gateway", "text/plain")
++        if mode == "redirect":
++            self.send_response(302)
++            # to an honest host: if the service followed it, the query would succeed instead of abstaining
++            self.send_header("Location", "http://127.0.0.1:19045" + self.path)
++            self.send_header("Content-Length", "0")
++            self.end_headers()
++            return
++        url = urllib.parse.urlsplit(self.path)
++        q = dict(urllib.parse.parse_qsl(url.query))
++        if url.path == "/v2/rates":
++            return self.rates(q, mode)
++        if url.path == "/v1/archive":
++            return self.archive(q, mode)
++        return self.send(404, b'{"message":"not found"}')
++
++    def rates(self, q, mode):
++        if q.get("providers") != "ecb" or not {"date", "base", "quotes"} <= q.keys():
++            return self.send(422, b'{"message":"bad request"}')
++        if q["date"] in STATUS_DAYS:
++            return self.send(STATUS_DAYS[q["date"]], b'{"message":"recorded status"}')
++        date = HOLIDAY_FALLBACK.get(q["date"], q["date"])
++        rate = RATES.get((date, q["base"], q["quotes"]))
++        if rate is None:
++            return self.send(200, b"[]")
++        row = ('{"date":"%s","base":"%s","quote":"%s","rate":%s}'
++               % (date, q["base"], q["quotes"], num(rate, mode)))
++        body = ("[" + ",".join([row] * (2 if date in DUPLICATED else 1)) + "]").encode()
++        return self.send(200, body)
++
++    def archive(self, q, mode):
++        if any(q.get(k) != v for k, v in PINNED.items()) or q.get("start_date") != q.get("end_date"):
++            return self.send(400, b'{"error":true,"reason":"unpinned request"}')
++        key = (q.get("latitude"), q.get("longitude"), q.get("start_date"), q.get("daily"))
++        if key not in WEATHER:
++            return self.send(400, b'{"error":true,"reason":"no recorded data"}')
++        value, unit = WEATHER[key]
++        glat, glon = GRID[(key[0], key[1])]
++        v = "null" if value is None else num(value, mode)
++        body = ('{"latitude":%s,"longitude":%s,"generationtime_ms":0.%d,"utc_offset_seconds":0,"timezone":"GMT",'
++                '"daily_units":{"time":"iso8601","%s":%s},"daily":{"time":["%s"],"%s":[%s]}}'
++                % (glat, glon, id(self) % 997, key[3], json.dumps(unit), key[2], key[3], v)).encode("utf-8")
++        return self.send(200, body)
++
++
++def main():
++    p = argparse.ArgumentParser()
++    p.add_argument("--port", type=int, required=True)
++    g = p.add_mutually_exclusive_group()
++    for m in ("alt", "tamper", "broken", "redirect"):
++        g.add_argument("--" + m, action="store_true")
++    a = p.parse_args()
++    server = http.server.ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
++    server.mode = next((m for m in ("alt", "tamper", "broken", "redirect") if getattr(a, m)), "honest")
++    server.serve_forever()
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/oracles/read_http/test/selftest.py b/oracles/read_http/test/selftest.py
+new file mode 100755
+index 0000000..6a43e51
+--- /dev/null
++++ b/oracles/read_http/test/selftest.py
+@@ -0,0 +1,234 @@
++#!/usr/bin/env python3
++"""Selftest for read_http_service.py against mock_sources.py. Run:
++    python3 test/mock_sources.py --port 19045 &
++    python3 test/mock_sources.py --port 19046 --alt &
++    python3 test/mock_sources.py --port 19047 --tamper &
++    python3 test/mock_sources.py --port 19048 --broken &
++    python3 test/mock_sources.py --port 19049 --redirect &
++    python3 test/selftest.py           (exit 0 = all pass)
++"""
++
++import datetime
++import os
++import socket
++import struct
++import sys
++import threading
++
++HERE = os.path.dirname(__file__)
++sys.path.insert(0, os.path.join(HERE, ".."))
++
++import read_http_service as svc
++
++GOOD, ALT, TAMPER, BROKEN, REDIRECT = (f"http://127.0.0.1:{p}" for p in range(19045, 19050))
++TODAY = datetime.date(2024, 7, 1)
++failures = 0
++
++
++def check(cond, what):
++    global failures
++    print(f"  [{'PASS' if cond else 'FAIL'}] {what}")
++    if not cond:
++        failures += 1
++
++
++def configure(fx=(GOOD, ALT), wx=(GOOD, ALT), allow_local=True):
++    os.environ["HTTP_READ_FRANKFURTER_HOSTS"] = ",".join(fx)
++    os.environ["HTTP_READ_OPENMETEO_ARCHIVE_HOSTS"] = ",".join(wx)
++    os.environ["HTTP_READ_TIMEOUT_S"] = "5"
++    os.environ["HTTP_READ_MIN_INTERVAL_MS"] = "0"
++    os.environ["HTTP_READ_ALLOW_LOCAL_HOSTS"] = "1" if allow_local else "0"
++    return svc.load_config()
++
++
++def query(source="frankfurter", endpoint=1, day=datetime.date(2024, 1, 2), params=("EUR", "USD"),
++          field="rate", vtype=svc.VT_DECIMAL, decimals=4, ts=None, raw_source=None, raw_params=None):
++    src = raw_source if raw_source is not None else source.encode().ljust(32, b"\0")
++    if raw_params is None:
++        raw_params = b"".join(p.encode().ljust(32, b"\0") for p in params).ljust(128, b"\0")
++    stamp = svc.encode_day(day) if ts is None else ts
++    return struct.pack("<32sQQ128s64sQQ", src, endpoint, stamp, raw_params, field.encode().ljust(64, b"\0"),
++                       vtype, decimals)
++
++
++def run(config, payload, today=TODAY):
++    flags, reply = svc.handle_query(config, payload, today)
++    code, vtype, iv, tlen = struct.unpack("<QQqQ", reply[:32])
++    return flags, code, iv, reply[32:32 + tlen], reply
++
++
++def ok(config, payload, today=TODAY):
++    flags, code, iv, text, _ = run(config, payload, today)
++    return flags == svc.NO_ERROR and code == svc.SUCCESS, iv, text
++
++
++def code_of(config, payload, today=TODAY):
++    flags, code, iv, text, reply = run(config, payload, today)
++    clean = reply[8:] == bytes(svc.REPLY_SIZE - 8)
++    return (code if flags == svc.NO_ERROR else "ABSTAIN") if (code == 0 or clean) else "DIRTY"
++
++
++def main():
++    print("-- layout")
++    check(len(query()) == svc.QUERY_SIZE == 256 and svc.REPLY_SIZE == 160, "query 256 bytes, reply 160 bytes")
++    d = datetime.date(2024, 2, 29)
++    check(svc.decode_day(svc.encode_day(d)) == d, "DateAndTime packing round-trips (leap day)")
++
++    print("-- Frankfurter (ECB reference rate for a closed day)")
++    cfg = configure()
++    good, iv, _ = ok(cfg, query())
++    check(good and iv == 10956, f"EUR/USD 2024-01-02 at 4 decimals = 10956 (got {iv})")
++    good, iv, _ = ok(cfg, query(decimals=8))
++    check(good and iv == 109560000, "same rate at 8 decimals = 109560000 (exact, no floating point)")
++    check(ok(cfg, query())[0], "hosts writing 1.0956 and 1.09560 agree (numbers compared exactly, not as text)")
++    good, iv, _ = ok(configure(fx=(GOOD,)), query())
++    check(good and iv == 10956, "one host configured: fetched twice and answered")
++    _, iv5, _ = ok(cfg, query(day=datetime.date(2024, 1, 3), params=("EUR", "GBP"), decimals=5))
++    _, iv6, _ = ok(cfg, query(day=datetime.date(2024, 1, 4), params=("EUR", "GBP"), decimals=5))
++    check(iv5 == 86518 and iv6 == 86518, f"half to even: 86518.5 -> 86518, 86517.5 -> 86518 (got {iv5}, {iv6})")
++    good, iv, _ = ok(cfg, query(params=("EUR", "JPY"), decimals=0))
++    check(good and iv == 156, "EUR/JPY 155.68 at 0 decimals rounds to 156")
++    good, _, text = ok(cfg, query(field="date", vtype=svc.VT_TEXT, decimals=0))
++    check(good and text == b"2024-01-02", "text field: the date the rate is for")
++    check(code_of(cfg, query(day=datetime.date(2024, 1, 1))) == svc.NO_DATA,
++          "holiday (source falls back to an earlier day's row): NO_DATA")
++    check(code_of(cfg, query(day=datetime.date(2024, 1, 5))) == svc.NO_DATA, "no ECB row for that day: NO_DATA")
++    check(code_of(configure(fx=(BROKEN,)), query(day=TODAY)) == svc.NOT_FINAL,
++          "today is not closed: NOT_FINAL, decided before fetching anything")
++    check(code_of(cfg, query(day=TODAY + datetime.timedelta(days=3))) == svc.NOT_FINAL, "future day: NOT_FINAL")
++    check(code_of(cfg, query(params=("EUR", "XXX"))) == svc.BAD_QUERY, "unknown currency: BAD_QUERY")
++    check(code_of(cfg, query(params=("EUR", "EUR"))) == svc.BAD_QUERY, "same currency twice: BAD_QUERY")
++    check(code_of(cfg, query(params=("eur", "usd"))) == svc.BAD_QUERY, "lower-case codes: BAD_QUERY (one spelling)")
++    check(code_of(cfg, query(params=("EUR", "USD", "X"))) == svc.BAD_QUERY, "extra parameter: BAD_QUERY")
++    check(code_of(cfg, query(decimals=18)) == svc.SUCCESS, "1.0956 at 18 decimals still fits sint64")
++    check(code_of(cfg, query(params=("EUR", "JPY"), decimals=18)) == svc.VALUE_TOO_LARGE,
++          "155.68 at 18 decimals: VALUE_TOO_LARGE")
++    check(code_of(cfg, query(vtype=svc.VT_TEXT, decimals=0)) == svc.TYPE_MISMATCH, "a number asked for as text: TYPE_MISMATCH")
++    check(code_of(cfg, query(vtype=svc.VT_BOOLEAN, decimals=0)) == svc.TYPE_MISMATCH, "a number asked for as boolean: TYPE_MISMATCH")
++    check(code_of(cfg, query(field="date", decimals=2)) == svc.TYPE_MISMATCH, "text asked for as a decimal: TYPE_MISMATCH")
++    check(code_of(cfg, query(field="volume")) == svc.NO_FIELD, "missing field: NO_FIELD")
++    check(code_of(cfg, query(field="rate.inner")) == svc.NO_FIELD, "path through a number: NO_FIELD")
++
++    print("-- abstaining")
++    check(code_of(configure(fx=(GOOD, TAMPER)), query()) == "ABSTAIN", "a lying second host: the two fetches disagree, abstain")
++    check(code_of(configure(fx=(BROKEN, GOOD)), query()) == "ABSTAIN", "a failing host (502): abstain")
++    check(code_of(configure(fx=(REDIRECT, GOOD)), query()) == "ABSTAIN", "a redirect: refused, abstain")
++    check(code_of(configure(fx=("http://127.0.0.1:1",)), query()) == "ABSTAIN", "connection refused: abstain")
++    check(code_of(configure(allow_local=False), query()) == "ABSTAIN", "http:// outside test mode: refused, abstain")
++    for host in ("https://127.0.0.1/", "https://localhost/", "https://10.1.2.3/", "https://[::1]/",
++                 "https://169.254.169.254/"):
++        try:
++            svc._check_host(host, False)
++            refused = False
++        except svc.Abstain:
++            refused = True
++        check(refused, f"{host} (not a public address): refused")
++    for url, what in (("http://93.184.216.34/", "plain http to a public address"),
++                      ("ftp://93.184.216.34/", "ftp")):
++        try:
++            svc._check_host(url, False)
++            refused = False
++        except svc.Abstain:
++            refused = True
++        check(refused, f"{what}: refused")
++    try:
++        svc._check_host("https://93.184.216.34/", False)
++        allowed = True
++    except svc.Abstain:
++        allowed = False
++    check(allowed, "https to a public address: allowed")
++    try:
++        svc._check_host("https://user:pw@93.184.216.34/", False)
++        refused = False
++    except svc.Abstain:
++        refused = True
++    check(refused, "a URL with credentials: refused")
++    check(code_of(cfg, query(day=datetime.date(2024, 1, 8))) == "ABSTAIN", "a source repeating its row: abstain")
++    check(code_of(cfg, query(day=datetime.date(2024, 1, 9))) == "ABSTAIN", "source answers HTTP 400: abstain, not NO_DATA")
++    check(code_of(cfg, query(day=datetime.date(2024, 1, 10))) == svc.NO_DATA, "source answers a definitive 404: NO_DATA")
++
++    print("-- Open-Meteo archive (ERA5 daily value, at least 14 days old)")
++    wx = lambda **kw: query(**{"source": "openmeteo_ar", "day": datetime.date(2024, 6, 1),
++                               "params": ("51.5074", "-0.1278", "precipitation_sum"), "field": "value",
++                               "decimals": 1, **kw})
++    good, iv, _ = ok(cfg, wx())
++    check(good and iv == 32, f"London rainfall 2024-06-01 = 3.2 mm -> 32 at 1 decimal (got {iv})")
++    good, _, text = ok(cfg, wx(params=("51.5074", "-0.1278", "temperature_2m_max"), field="unit",
++                               vtype=svc.VT_TEXT, decimals=0))
++    check(good and text == "°C".encode(), "unit as text, multi-byte UTF-8 counted in bytes")
++    good, iv, _ = ok(cfg, wx(field="latitude", decimals=3))
++    check(good and iv == 51500, "the grid cell actually used (51.5) is in the reply, not the one asked for")
++    check(code_of(cfg, wx(params=("51.5074", "-0.1278", "wind_direction_10m_dominant"), field="unit",
++                          vtype=svc.VT_TEXT, decimals=0)) == svc.VALUE_TOO_LARGE, "text over 128 bytes: VALUE_TOO_LARGE")
++    check(code_of(cfg, wx(day=datetime.date(2024, 6, 2))) == svc.NO_DATA, "archive has null for the day: NO_DATA")
++    check(code_of(cfg, wx(day=datetime.date(1939, 12, 31))) == svc.NO_DATA, "before 1940: NO_DATA, no fetch")
++    check(code_of(configure(wx=(BROKEN,)), wx(day=TODAY - datetime.timedelta(days=13))) == svc.NOT_FINAL,
++          "13 days old: NOT_FINAL (ERA5 still settling)")
++    for bad in ("051.5074", "51.50740", "+51.5", "-0", "91", "51.12345", "51."):
++        check(code_of(cfg, wx(params=(bad, "-0.1278", "precipitation_sum"))) == svc.BAD_QUERY,
++              f"non-canonical or out-of-range latitude {bad!r}: BAD_QUERY")
++    check(code_of(cfg, wx(params=("51.5074", "-180.5", "precipitation_sum"))) == svc.BAD_QUERY, "longitude -180.5: BAD_QUERY")
++    check(code_of(cfg, wx(params=("51.5074", "-0.1278", "precipitation"))) == svc.BAD_QUERY, "unknown variable: BAD_QUERY")
++    check(code_of(configure(wx=(GOOD, TAMPER)), wx()) == "ABSTAIN", "a lying weather mirror: abstain")
++    check(code_of(configure(wx=(GOOD,)), wx(params=("51.5074", "-0.1278", "rain_sum"))) == "ABSTAIN",
++          "source rejects the request (HTTP 400): abstain, not NO_DATA")
++
++    print("-- malformed queries (all BAD_QUERY, so every machine says the same)")
++    cases = {
++        "time part set on a daily endpoint": query(ts=svc.encode_day(datetime.date(2024, 1, 2)) | (12 << 32)),
++        "30 February": query(ts=(2024 << 46) | (2 << 42) | (30 << 37)),
++        "zero timestamp": query(ts=0),
++        "bytes after the source's padding": query(raw_source=b"frankfurter\0x".ljust(32, b"\0")),
++        "upper-case source id": query(source="Frankfurter"),
++        "empty source id": query(raw_source=bytes(32)),
++        "gap before a later parameter": query(raw_params=b"EUR".ljust(32, b"\0") + bytes(32) + b"USD".ljust(64, b"\0")),
++        "space inside a parameter": query(params=("EUR", "US D")),
++        "decimals 19": query(decimals=19),
++        "decimals set for text": query(field="date", vtype=svc.VT_TEXT, decimals=2),
++        "value type 0": query(vtype=0),
++        "value type 4": query(vtype=4),
++        "empty field": query(field=""),
++        "empty path segment": query(field="rate..x"),
++    }
++    for what, payload in cases.items():
++        check(code_of(cfg, payload) == svc.BAD_QUERY, what)
++    check(code_of(cfg, query(source="binance")) == svc.SOURCE_UNSUPPORTED, "unknown source: SOURCE_UNSUPPORTED")
++    check(code_of(cfg, query(source="feedreg")) == svc.SOURCE_UNSUPPORTED, "feedreg (phase 4): SOURCE_UNSUPPORTED")
++    check(code_of(cfg, query(endpoint=2)) == svc.SOURCE_UNSUPPORTED, "unknown endpoint: SOURCE_UNSUPPORTED")
++    flags, _ = svc.handle_query(cfg, b"\0" * 255, TODAY)
++    check(flags == svc.INVALID_ARG, "wrong payload length: INVALID_ARG flag")
++
++    print("-- determinism")
++    a = svc.handle_query(configure(fx=(GOOD, ALT)), query(), TODAY)
++    b = svc.handle_query(configure(fx=(ALT, GOOD)), query(), TODAY)
++    check(a == b, "two machines with differently formatting hosts produce identical reply bytes")
++
++    print("-- OM node framing over TCP")
++    server = svc.Server(("127.0.0.1", 0), svc.Handler)
++    server.config = configure()
++    threading.Thread(target=server.serve_forever, daemon=True).start()
++    s = socket.create_connection(server.server_address, timeout=10)
++
++    def frame(qid, index, payload):
++        size = 8 + 16 + len(payload)
++        return bytes([size & 0xFF, size >> 8 & 0xFF, size >> 16 & 0xFF, svc.OM_QUERY_TYPE]) + b"\x01\x02\x03\x04" \
++            + struct.pack("<QII", qid, index, 30000) + payload
++
++    s.sendall(frame(7, 3, query()))                 # misrouted interface: skipped, no reply
++    s.sendall(frame(42, svc.INTERFACE_INDEX, query()))
++    hdr = s.recv(8, socket.MSG_WAITALL)
++    size = hdr[0] | hdr[1] << 8 | hdr[2] << 16
++    body = s.recv(size - 8, socket.MSG_WAITALL)
++    qid, flags = struct.unpack("<QH", body[:10])
++    code, _, iv, _ = struct.unpack("<QQqQ", body[16:48])
++    check(hdr[3] == svc.OM_REPLY_TYPE and size == 8 + 16 + 160, "reply frame: type 191, 184 bytes")
++    check(qid == 42 and flags == 0 and code == 0 and iv == 10956, "misrouted frame skipped; query 42 answered 10956")
++    s.close()
++    server.shutdown()
++
++    print(f"SELFTEST {'PASSED' if failures == 0 else 'FAILED'} ({failures} failure(s))")
++    return 1 if failures else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+-- 
+2.43.0
+

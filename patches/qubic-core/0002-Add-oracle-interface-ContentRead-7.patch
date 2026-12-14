@@ -1,7 +1,7 @@
-From 72e1a169d5c604f6a62c4706be88a77059d99698 Mon Sep 17 00:00:00 2001
+From 5bb70b16e445559295b473b6fd7cfee6a8472616 Mon Sep 17 00:00:00 2001
 From: 0racl-lab <360770237+0racl-lab@users.noreply.github.com>
-Date: Tue, 24 Nov 2026 17:41:59 +0000
-Subject: [PATCH 2/3] Add oracle interface ContentRead (7)
+Date: Mon, 14 Dec 2026 14:17:39 +0000
+Subject: [PATCH 2/4] Add oracle interface ContentRead (7)
 
 Read a file named by the SHA-256 of its bytes: its size, a byte range (up to
 512 bytes) or one JSON field in RFC 8785 canonical form. The locator (IPFS CID
@@ -21,10 +21,10 @@ Claude-Session: https://claude.ai/code/session_01QHXGjDwxBARUytE2smA8oq
  create mode 100644 src/oracle_interfaces/ContentRead.h
 
 diff --git a/src/Qubic.vcxproj b/src/Qubic.vcxproj
-index 76e9f72..c3d242b 100644
+index 687ce9fa..0e83dad6 100644
 --- a/src/Qubic.vcxproj
 +++ b/src/Qubic.vcxproj
-@@ -125,6 +125,7 @@
+@@ -127,6 +127,7 @@
      <ClInclude Include="oracle_interfaces\QubicLogRead.h" />
      <ClInclude Include="oracle_interfaces\EvmCallRead.h" />
      <ClInclude Include="oracle_interfaces\UtxoTxRead.h" />
@@ -33,10 +33,10 @@ index 76e9f72..c3d242b 100644
      <ClInclude Include="platform\concurrency.h" />
      <ClInclude Include="four_q.h" />
 diff --git a/src/Qubic.vcxproj.filters b/src/Qubic.vcxproj.filters
-index 64e66b4..b4d803d 100644
+index 136c3a53..aba7cab0 100644
 --- a/src/Qubic.vcxproj.filters
 +++ b/src/Qubic.vcxproj.filters
-@@ -475,6 +475,9 @@
+@@ -481,6 +481,9 @@
      <ClInclude Include="oracle_interfaces\UtxoTxRead.h">
        <Filter>oracle_interfaces</Filter>
      </ClInclude>
@@ -47,7 +47,7 @@ index 64e66b4..b4d803d 100644
        <Filter>optimizations</Filter>
      </ClInclude>
 diff --git a/src/oracle_core/oracle_interfaces_def.h b/src/oracle_core/oracle_interfaces_def.h
-index d386b21..9e460d4 100644
+index ea96f7b7..5d80e4ac 100644
 --- a/src/oracle_core/oracle_interfaces_def.h
 +++ b/src/oracle_core/oracle_interfaces_def.h
 @@ -33,6 +33,10 @@ namespace OI
@@ -69,7 +69,7 @@ index d386b21..9e460d4 100644
  		// add new interface above this line (with DEFINE_ORACLE_INTERFACE; the order must match the interfaces indices)
  	};
  
-@@ -82,6 +87,7 @@ namespace OI
+@@ -100,6 +105,7 @@ namespace OI
  		REGISTER_ORACLE_INTERFACE(QubicLogRead);
  		REGISTER_ORACLE_INTERFACE(EvmCallRead);
  		REGISTER_ORACLE_INTERFACE(UtxoTxRead);
@@ -79,7 +79,7 @@ index d386b21..9e460d4 100644
  		for (uint32_t idx = 0; idx < oracleInterfacesCount; ++idx)
 diff --git a/src/oracle_interfaces/ContentRead.h b/src/oracle_interfaces/ContentRead.h
 new file mode 100644
-index 0000000..38e9189
+index 00000000..38e9189e
 --- /dev/null
 +++ b/src/oracle_interfaces/ContentRead.h
 @@ -0,0 +1,142 @@
@@ -226,10 +226,10 @@ index 0000000..38e9189
 +    }
 +};
 diff --git a/test/oracle_engine.cpp b/test/oracle_engine.cpp
-index 4f4b00c..7ac6ab2 100644
+index 0adb63e2..319fa4c3 100644
 --- a/test/oracle_engine.cpp
 +++ b/test/oracle_engine.cpp
-@@ -2149,8 +2149,8 @@ TEST(QubicLogReadOracle, DeterministicQueryBytes)
+@@ -2191,8 +2191,8 @@ TEST(OracleInterfaces, ReplyIsValidRegistry)
  }
  
  // --- EvmCallRead oracle interface (generic cross-chain read of EVM state at a finalized block) ---
@@ -240,7 +240,7 @@ index 4f4b00c..7ac6ab2 100644
  
  // Sizes and offsets are pinned so the query bytes and the reply digest stay canonical.
  TEST(EvmCallReadOracle, DataContract)
-@@ -2395,4 +2395,117 @@ TEST(UtxoTxReadOracle, DeterministicQueryBytes)
+@@ -2437,4 +2437,117 @@ TEST(UtxoTxReadOracle, DeterministicQueryBytes)
  	EXPECT_EQ(compareMem(&a, &b, sizeof(U::OracleQuery)), 0);
  }
  

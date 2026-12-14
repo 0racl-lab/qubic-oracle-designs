@@ -3,7 +3,10 @@ using namespace QPI;
 /**
 * Oracle interface "HttpRead" (see Price.h for general documentation about oracle interfaces).
 *
-* DRAFT - a plan for discussion, not implemented. See designs/http-read.md.
+* Phase 1 served by oracle-machine oracles/read_http (256-byte query, 160-byte reply): sources
+* "frankfurter" (endpoint 1: ECB reference rate for a closed UTC day, params base and quote) and
+* "openmeteo_ar" (endpoint 1: ERA5 daily value at least 14 days old, params latitude, longitude and
+* variable). Daily endpoints take a timestamp whose time part is zero. See designs/http-read.md.
 *
 * Read ONE value from an approved public web API. There are no raw URLs: a query names a source and
 * one of its endpoints, both defined in reviewed code (an adapter in the oracle machine, listed here),

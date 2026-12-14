@@ -1,7 +1,7 @@
-From ce2abc953a8e2b787a80d262342ccce2bb4632da Mon Sep 17 00:00:00 2001
+From 6f944394a66fc5ae9ad11d3fb0d22fb714ae52f2 Mon Sep 17 00:00:00 2001
 From: 0racl-lab <360770237+0racl-lab@users.noreply.github.com>
-Date: Wed, 25 Nov 2026 11:16:32 +0000
-Subject: [PATCH 3/3] Add oracle interface EvmTxRead (8)
+Date: Mon, 14 Dec 2026 14:17:39 +0000
+Subject: [PATCH 3/4] Add oracle interface EvmTxRead (8)
 
 One finalized EVM transaction: block number, block hash, block timestamp,
 position, sender, recipient, native value, nonce, type, status and log
@@ -26,10 +26,10 @@ Claude-Session: https://claude.ai/code/session_01QHXGjDwxBARUytE2smA8oq
  create mode 100644 src/oracle_interfaces/EvmTxRead.h
 
 diff --git a/src/Qubic.vcxproj b/src/Qubic.vcxproj
-index c3d242b..5a94e1c 100644
+index 0e83dad6..b1e18af4 100644
 --- a/src/Qubic.vcxproj
 +++ b/src/Qubic.vcxproj
-@@ -126,6 +126,7 @@
+@@ -128,6 +128,7 @@
      <ClInclude Include="oracle_interfaces\EvmCallRead.h" />
      <ClInclude Include="oracle_interfaces\UtxoTxRead.h" />
      <ClInclude Include="oracle_interfaces\ContentRead.h" />
@@ -38,10 +38,10 @@ index c3d242b..5a94e1c 100644
      <ClInclude Include="platform\concurrency.h" />
      <ClInclude Include="four_q.h" />
 diff --git a/src/Qubic.vcxproj.filters b/src/Qubic.vcxproj.filters
-index b4d803d..41f8d55 100644
+index aba7cab0..382f0892 100644
 --- a/src/Qubic.vcxproj.filters
 +++ b/src/Qubic.vcxproj.filters
-@@ -478,6 +478,9 @@
+@@ -484,6 +484,9 @@
      <ClInclude Include="oracle_interfaces\ContentRead.h">
        <Filter>oracle_interfaces</Filter>
      </ClInclude>
@@ -52,7 +52,7 @@ index b4d803d..41f8d55 100644
        <Filter>optimizations</Filter>
      </ClInclude>
 diff --git a/src/oracle_core/oracle_interfaces_def.h b/src/oracle_core/oracle_interfaces_def.h
-index 9e460d4..51a0810 100644
+index 5d80e4ac..2e53593b 100644
 --- a/src/oracle_core/oracle_interfaces_def.h
 +++ b/src/oracle_core/oracle_interfaces_def.h
 @@ -37,6 +37,10 @@ namespace OI
@@ -74,7 +74,7 @@ index 9e460d4..51a0810 100644
  		// add new interface above this line (with DEFINE_ORACLE_INTERFACE; the order must match the interfaces indices)
  	};
  
-@@ -88,6 +93,7 @@ namespace OI
+@@ -106,6 +111,7 @@ namespace OI
  		REGISTER_ORACLE_INTERFACE(EvmCallRead);
  		REGISTER_ORACLE_INTERFACE(UtxoTxRead);
  		REGISTER_ORACLE_INTERFACE(ContentRead);
@@ -84,7 +84,7 @@ index 9e460d4..51a0810 100644
  		for (uint32_t idx = 0; idx < oracleInterfacesCount; ++idx)
 diff --git a/src/oracle_interfaces/EvmTxRead.h b/src/oracle_interfaces/EvmTxRead.h
 new file mode 100644
-index 0000000..d87c399
+index 00000000..d87c399d
 --- /dev/null
 +++ b/src/oracle_interfaces/EvmTxRead.h
 @@ -0,0 +1,161 @@
@@ -250,10 +250,10 @@ index 0000000..d87c399
 +    }
 +};
 diff --git a/test/oracle_engine.cpp b/test/oracle_engine.cpp
-index 7ac6ab2..243f8e2 100644
+index 319fa4c3..ce20e7af 100644
 --- a/test/oracle_engine.cpp
 +++ b/test/oracle_engine.cpp
-@@ -2149,7 +2149,7 @@ TEST(QubicLogReadOracle, DeterministicQueryBytes)
+@@ -2191,7 +2191,7 @@ TEST(OracleInterfaces, ReplyIsValidRegistry)
  }
  
  // --- EvmCallRead oracle interface (generic cross-chain read of EVM state at a finalized block) ---
@@ -262,7 +262,7 @@ index 7ac6ab2..243f8e2 100644
  // by the qubic-oracle-designs check, which compiles only this block against the interface registry)
  
  // Sizes and offsets are pinned so the query bytes and the reply digest stay canonical.
-@@ -2508,4 +2508,157 @@ TEST(ContentReadOracle, DeterministicQueryBytes)
+@@ -2550,4 +2550,157 @@ TEST(ContentReadOracle, DeterministicQueryBytes)
  	EXPECT_EQ(compareMem(&a, &b, sizeof(C::OracleQuery)), 0);
  }
  

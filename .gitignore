@@ -3,3 +3,6 @@
 .impl/
 .contract/
 .pr/
+.cli/
+.devkit/
+om_log.txt

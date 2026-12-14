@@ -1,0 +1,440 @@
+From 730b35daf1f285315cac5e522b952fbc4eb262b0 Mon Sep 17 00:00:00 2001
+From: 0racl-lab <360770237+0racl-lab@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 14:17:39 +0000
+Subject: [PATCH 4/4] Add oracle interface HttpRead (9)
+
+Read ONE value from an approved public web API. A query names a source
+and an endpoint (reviewed adapters in the oracle machine, never a raw
+URL), a timestamp, up to four validated parameters, a field and how to
+return it: a decimal scaled exactly by 10^decimals (round half to even,
+from the response text), text up to 128 bytes, or a boolean. Phase 1
+sources: "frankfurter" (ECB reference rate for a closed UTC day) and
+"openmeteo_ar" (ERA5 daily value at least 14 days old). NOT_FINAL is
+retriable. Fee 200 QU. Registered in oracle_interfaces_def.h; tests added
+to test/oracle_engine.cpp, including that the source-id helpers produce
+the zero-padded ASCII the service parses, and that all five new
+interfaces are registered in replyIsValidFunc (core >= v1.316).
+Reference service: oracle-machine oracles/read_http.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01QHXGjDmZrd9FPHbGxTLoBt
+---
+ src/Qubic.vcxproj                       |   1 +
+ src/Qubic.vcxproj.filters               |   3 +
+ src/oracle_core/oracle_interfaces_def.h |   6 +
+ src/oracle_interfaces/HttpRead.h        | 156 +++++++++++++++++++++
+ test/oracle_engine.cpp                  | 174 +++++++++++++++++++++++-
+ 5 files changed, 338 insertions(+), 2 deletions(-)
+ create mode 100644 src/oracle_interfaces/HttpRead.h
+
+diff --git a/src/Qubic.vcxproj b/src/Qubic.vcxproj
+index b1e18af4..77dc21b3 100644
+--- a/src/Qubic.vcxproj
++++ b/src/Qubic.vcxproj
+@@ -129,6 +129,7 @@
+     <ClInclude Include="oracle_interfaces\UtxoTxRead.h" />
+     <ClInclude Include="oracle_interfaces\ContentRead.h" />
+     <ClInclude Include="oracle_interfaces\EvmTxRead.h" />
++    <ClInclude Include="oracle_interfaces\HttpRead.h" />
+     <ClInclude Include="platform\assert.h" />
+     <ClInclude Include="platform\concurrency.h" />
+     <ClInclude Include="four_q.h" />
+diff --git a/src/Qubic.vcxproj.filters b/src/Qubic.vcxproj.filters
+index 382f0892..829d3914 100644
+--- a/src/Qubic.vcxproj.filters
++++ b/src/Qubic.vcxproj.filters
+@@ -487,6 +487,9 @@
+     <ClInclude Include="oracle_interfaces\EvmTxRead.h">
+       <Filter>oracle_interfaces</Filter>
+     </ClInclude>
++    <ClInclude Include="oracle_interfaces\HttpRead.h">
++      <Filter>oracle_interfaces</Filter>
++    </ClInclude>
+     <ClInclude Include="optimizations\opt_parallel_sign_votes.h">
+       <Filter>optimizations</Filter>
+     </ClInclude>
+diff --git a/src/oracle_core/oracle_interfaces_def.h b/src/oracle_core/oracle_interfaces_def.h
+index 2e53593b..d410bd8e 100644
+--- a/src/oracle_core/oracle_interfaces_def.h
++++ b/src/oracle_core/oracle_interfaces_def.h
+@@ -41,6 +41,10 @@ namespace OI
+ #include "oracle_interfaces/EvmTxRead.h"
+ #undef ORACLE_INTERFACE_INDEX
+ 
++#define ORACLE_INTERFACE_INDEX 9
++#include "oracle_interfaces/HttpRead.h"
++#undef ORACLE_INTERFACE_INDEX
++
+ // add new interface above this line (define ORACLE_INTERFACE_INDEX, include the header file and undef ORACLE_INTERFACE_INDEX)
+ 
+ #define DEFINE_ORACLE_INTERFACE(Interface) {sizeof(Interface::OracleQuery), sizeof(Interface::OracleReply)}
+@@ -58,6 +62,7 @@ namespace OI
+ 		DEFINE_ORACLE_INTERFACE(UtxoTxRead),
+ 		DEFINE_ORACLE_INTERFACE(ContentRead),
+ 		DEFINE_ORACLE_INTERFACE(EvmTxRead),
++		DEFINE_ORACLE_INTERFACE(HttpRead),
+ 		// add new interface above this line (with DEFINE_ORACLE_INTERFACE; the order must match the interfaces indices)
+ 	};
+ 
+@@ -112,6 +117,7 @@ namespace OI
+ 		REGISTER_ORACLE_INTERFACE(UtxoTxRead);
+ 		REGISTER_ORACLE_INTERFACE(ContentRead);
+ 		REGISTER_ORACLE_INTERFACE(EvmTxRead);
++		REGISTER_ORACLE_INTERFACE(HttpRead);
+ 		// add new interface above this line (with REGISTER_ORACLE_INTERFACE)
+ 
+ 		for (uint32_t idx = 0; idx < oracleInterfacesCount; ++idx)
+diff --git a/src/oracle_interfaces/HttpRead.h b/src/oracle_interfaces/HttpRead.h
+new file mode 100644
+index 00000000..9e63ab07
+--- /dev/null
++++ b/src/oracle_interfaces/HttpRead.h
+@@ -0,0 +1,156 @@
++using namespace QPI;
++
++/**
++* Oracle interface "HttpRead" (see Price.h for general documentation about oracle interfaces).
++*
++* Phase 1 served by oracle-machine oracles/read_http (256-byte query, 160-byte reply): sources
++* "frankfurter" (endpoint 1: ECB reference rate for a closed UTC day, params base and quote) and
++* "openmeteo_ar" (endpoint 1: ERA5 daily value at least 14 days old, params latitude, longitude and
++* variable). Daily endpoints take a timestamp whose time part is zero. See designs/http-read.md.
++*
++* Read ONE value from an approved public web API. There are no raw URLs: a query names a source and
++* one of its endpoints, both defined in reviewed code (an adapter in the oracle machine, listed here),
++* plus validated parameters, an exact timestamp, a field path and how to return the value. Like
++* Price, each answer is pinned to a moment, so every machine asks the same question.
++*
++* Determinism (see Price.h): only endpoints whose answer cannot change are allowed in phase 1:
++*   - historical values for a past timestamp (a daily FX reference rate, a day's weather record), or
++*   - final published figures, where the adapter checks the source's own "final" flag and answers
++*     RESULT_NOT_FINAL until then (retriable).
++* Numbers are taken from the response TEXT as exact decimals, scaled by 10^decimals and rounded
++* half-to-even, never via floating point. On failure all reply fields except code MUST be zero. A
++* source that errors or that disagrees with the machine's second fetch makes the machine abstain.
++*/
++struct HttpRead
++{
++    //-------------------------------------------------------------------------
++    // Mandatory oracle interface definitions
++
++    /// Oracle interface index
++    static constexpr uint32 oracleInterfaceIndex = ORACLE_INTERFACE_INDEX;
++
++    //--- How the value is returned
++    struct ValueType
++    {
++        static constexpr uint64 decimal = 1;  ///< number scaled by 10^decimals into intValue (round half to even)
++        static constexpr uint64 text    = 2;  ///< UTF-8 string into text (up to 128 bytes)
++        static constexpr uint64 boolean = 3;  ///< true/false into intValue (1/0)
++    };
++
++    //--- Result codes returned in OracleReply.code. 0 means success; any non-zero value is a failure
++    //    reason and implies all other reply fields are all-zero.
++    static constexpr uint64 RESULT_SUCCESS            = 0;  ///< value returned
++    static constexpr uint64 RESULT_BAD_QUERY          = 1;  ///< parameters fail the endpoint's validation, bad timestamp, dirty padding
++    static constexpr uint64 RESULT_SOURCE_UNSUPPORTED = 2;  ///< unknown source or endpoint
++    static constexpr uint64 RESULT_NO_DATA            = 3;  ///< the source definitively has no value for these parameters and time
++    static constexpr uint64 RESULT_NOT_FINAL          = 4;  ///< the event or period is not final yet (retriable)
++    static constexpr uint64 RESULT_NO_FIELD           = 5;  ///< the field path is not in the response
++    static constexpr uint64 RESULT_TYPE_MISMATCH      = 6;  ///< the field is not of the requested value type
++    static constexpr uint64 RESULT_VALUE_TOO_LARGE    = 7;  ///< scaled number outside sint64, or text over 128 bytes
++    // add new result codes above this line
++
++    /// Largest scaling exponent for ValueType::decimal.
++    static constexpr uint64 MAX_DECIMALS = 18;
++
++    /// Oracle query data / input to the oracle machine. Fixed 256 bytes.
++    struct OracleQuery
++    {
++        /// Source, e.g. getFrankfurterSourceId(). Each source is one reviewed adapter.
++        id source;                       // [0..32)
++
++        /// Endpoint number within the source (documented per source in designs/http-read.md).
++        uint64 endpoint;                 // [32..40)
++
++        /// The moment the value is for (historical endpoints), or the event's scheduled time.
++        DateAndTime timestamp;           // [40..48)
++
++        /// Up to 4 parameters, 32 bytes each, printable ASCII, zero-padded; each validated by the
++        /// endpoint's own rule (e.g. a currency code, a coordinate, an event id).
++        Array<uint8, 128> params;        // [48..176)
++
++        /// Dot path of the field to return within the endpoint's normalized response, zero-padded.
++        Array<uint8, 64> field;          // [176..240)
++
++        /// One of ValueType.
++        uint64 valueType;                // [240..248)
++
++        /// ValueType::decimal: scaling exponent 0..MAX_DECIMALS; otherwise 0.
++        uint64 decimals;                 // [248..256)
++    };
++
++    /// Oracle reply data / output of the oracle machine. Fixed 160 bytes.
++    /// On failure (code != RESULT_SUCCESS) all other fields MUST be all-zero.
++    struct OracleReply
++    {
++        /// One of the RESULT_* codes above.
++        uint64 code;                     // [0..8)
++
++        /// The value type returned (copied from the query).
++        uint64 valueType;                // [8..16)
++
++        /// decimal: the scaled number; boolean: 1 or 0; text: 0.
++        sint64 intValue;                 // [16..24)
++
++        /// text: number of valid bytes in text (0..128); otherwise 0.
++        uint64 textLen;                  // [24..32)
++
++        /// text: UTF-8 bytes, zero-padded.
++        Array<uint8, 128> text;          // [32..160)
++    };
++
++    /// Return query fee. Web reads cost oracle machines bandwidth and the source's rate limits.
++    static sint64 getQueryFee(const OracleQuery& query)
++    {
++        return 200;
++    }
++
++    //-------------------------------------------------------------------------
++    // Optional: convenience features for contracts using the oracle interface
++
++    /// Source: Frankfurter (European Central Bank reference exchange rates, daily, historical).
++    static id getFrankfurterSourceId()
++    {
++        using namespace Ch;
++        return id(f, r, a, n, k, f, u, r, t, e, r);
++    }
++
++    /// Source: Open-Meteo historical weather archive (daily values by coordinate and date).
++    static id getOpenMeteoArchiveSourceId()
++    {
++        using namespace Ch;
++        return id(o, p, e, n, m, e, t, e, o, underscore, a, r);
++    }
++
++    /// Source: a feed approved in the FeedRegistry contract (contracts/FeedRegistry.h). Only the
++    /// registry sends these queries; for this source the query fields mean:
++    ///   endpoint            the registry's request id
++    ///   timestamp, params   as the registry recorded them for that request
++    ///   field               unused, all zero
++    ///   valueType, decimals the feed's
++    /// The oracle machine reads the request with the registry's GetRequest function through the
++    /// operator's own bob node (qubic_querySmartContract, as read_qubic_log reads receipts). The
++    /// registry records the request in the tick it sends the query, so a missing record is read again
++    /// every second for up to 10 seconds, with a new bob nonce each time; if it is still missing the
++    /// machine abstains. It serves
++    /// the query only if the request is pending, its oracleQueryId is this query's id, its timestamp
++    /// and params equal the query's, and the feed's stored definition hashes to the request's
++    /// definitionHash; a record that does not match is answered RESULT_SOURCE_UNSUPPORTED. The URL,
++    /// the value path and the time policy come from that definition.
++    static id getFeedRegistrySourceId()
++    {
++        using namespace Ch;
++        return id(f, e, e, d, r, e, g);
++    }
++
++    /// True if the reply carries a value.
++    static bool replyIsValid(const OracleReply& reply)
++    {
++        return reply.code == RESULT_SUCCESS;
++    }
++
++    /// True if a failed reply should be retried later rather than treated as final.
++    static bool replyIsRetriable(const OracleReply& reply)
++    {
++        return reply.code == RESULT_NOT_FINAL;
++    }
++};
+diff --git a/test/oracle_engine.cpp b/test/oracle_engine.cpp
+index ce20e7af..6b670656 100644
+--- a/test/oracle_engine.cpp
++++ b/test/oracle_engine.cpp
+@@ -2191,7 +2191,7 @@ TEST(OracleInterfaces, ReplyIsValidRegistry)
+ }
+ 
+ // --- EvmCallRead oracle interface (generic cross-chain read of EVM state at a finalized block) ---
+-// BEGIN EvmCallRead / UtxoTxRead / ContentRead / EvmTxRead interface tests (self-contained: also built on Linux
++// BEGIN EvmCallRead / UtxoTxRead / ContentRead / EvmTxRead / HttpRead interface tests (self-contained: also built on Linux
+ // by the qubic-oracle-designs check, which compiles only this block against the interface registry)
+ 
+ // Sizes and offsets are pinned so the query bytes and the reply digest stay canonical.
+@@ -2703,4 +2703,174 @@ TEST(EvmTxReadOracle, DeterministicQueryBytes)
+ 	EXPECT_EQ(compareMem(&a, &roundtrip, sizeof(E::OracleQuery)), 0);
+ }
+ 
+-// END EvmCallRead / UtxoTxRead / ContentRead / EvmTxRead interface tests
++// --- HttpRead oracle interface (one value from an approved public web API, phase 1) ---
++
++TEST(HttpReadOracle, DataContract)
++{
++	using H = OI::HttpRead;
++
++	// registered at index 9
++	EXPECT_EQ(H::oracleInterfaceIndex, 9u);
++	EXPECT_LT(H::oracleInterfaceIndex, OI::oracleInterfacesCount);
++
++	// fits within transaction limits
++	EXPECT_LE(sizeof(H::OracleQuery), (size_t)MAX_ORACLE_QUERY_SIZE);
++	EXPECT_LE(sizeof(H::OracleReply), (size_t)MAX_ORACLE_REPLY_SIZE);
++
++	// pinned sizes and offsets (no padding holes); oracles/read_http parses exactly this layout
++	EXPECT_EQ(sizeof(H::OracleQuery), 256u);
++	EXPECT_EQ(sizeof(H::OracleReply), 160u);
++	EXPECT_EQ(offsetof(H::OracleQuery, endpoint), 32u);
++	EXPECT_EQ(offsetof(H::OracleQuery, timestamp), 40u);
++	EXPECT_EQ(offsetof(H::OracleQuery, params), 48u);
++	EXPECT_EQ(offsetof(H::OracleQuery, field), 176u);
++	EXPECT_EQ(offsetof(H::OracleQuery, valueType), 240u);
++	EXPECT_EQ(offsetof(H::OracleQuery, decimals), 248u);
++	EXPECT_EQ(offsetof(H::OracleReply, valueType), 8u);
++	EXPECT_EQ(offsetof(H::OracleReply, intValue), 16u);
++	EXPECT_EQ(offsetof(H::OracleReply, textLen), 24u);
++	EXPECT_EQ(offsetof(H::OracleReply, text), 32u);
++
++	// registry size table matches the actual structs
++	EXPECT_EQ(OI::oracleInterfaces[H::oracleInterfaceIndex].querySize, sizeof(H::OracleQuery));
++	EXPECT_EQ(OI::oracleInterfaces[H::oracleInterfaceIndex].replySize, sizeof(H::OracleReply));
++}
++
++TEST(HttpReadOracle, QueryFee)
++{
++	using H = OI::HttpRead;
++
++	EXPECT_TRUE(OI::initOracleInterfaces());
++
++	H::OracleQuery query{};
++	query.source = H::getFrankfurterSourceId();
++	EXPECT_EQ(H::getQueryFee(query), 200);
++	EXPECT_GE(H::getQueryFee(query), MIN_ORACLE_QUERY_FEE);
++	auto* feeFunc = OI::getOracleQueryFeeFunc[H::oracleInterfaceIndex];
++	ASSERT_NE(feeFunc, nullptr);
++	EXPECT_EQ(feeFunc(&query), 200);
++}
++
++// The service reads the source id as zero-padded ASCII: check the helpers produce exactly those bytes.
++static void expectAsciiId(const QPI::id& source, const char* text)
++{
++	unsigned char expected[32];
++	setMem(expected, sizeof(expected), 0);
++	copyMem(expected, text, strlen(text));
++	EXPECT_EQ(compareMem(&source, expected, 32), 0) << text;
++}
++
++TEST(HttpReadOracle, SourceIdsAreAscii)
++{
++	using H = OI::HttpRead;
++
++	expectAsciiId(H::getFrankfurterSourceId(), "frankfurter");
++	expectAsciiId(H::getOpenMeteoArchiveSourceId(), "openmeteo_ar");
++	expectAsciiId(H::getFeedRegistrySourceId(), "feedreg");
++}
++
++TEST(HttpReadOracle, ResultCodesAndReplyHelpers)
++{
++	using H = OI::HttpRead;
++
++	EXPECT_EQ(H::RESULT_SUCCESS, 0u);
++	const QPI::uint64 failureCodes[] = {
++		H::RESULT_BAD_QUERY, H::RESULT_SOURCE_UNSUPPORTED, H::RESULT_NO_DATA, H::RESULT_NOT_FINAL,
++		H::RESULT_NO_FIELD, H::RESULT_TYPE_MISMATCH, H::RESULT_VALUE_TOO_LARGE,
++	};
++	const unsigned n = sizeof(failureCodes) / sizeof(failureCodes[0]);
++	for (unsigned i = 0; i < n; ++i)
++	{
++		EXPECT_EQ(failureCodes[i], (QPI::uint64)(i + 1));   // read_http uses these exact numbers
++		for (unsigned j = i + 1; j < n; ++j)
++			EXPECT_NE(failureCodes[i], failureCodes[j]);
++	}
++	EXPECT_EQ(H::ValueType::decimal, 1u);
++	EXPECT_EQ(H::ValueType::text, 2u);
++	EXPECT_EQ(H::ValueType::boolean, 3u);
++	EXPECT_EQ(H::MAX_DECIMALS, 18u);
++
++	H::OracleReply reply{};
++	reply.code = H::RESULT_SUCCESS;
++	EXPECT_TRUE(H::replyIsValid(reply));
++	EXPECT_FALSE(H::replyIsRetriable(reply));
++	reply.code = H::RESULT_NOT_FINAL;             // the day isn't over yet: ask again later
++	EXPECT_FALSE(H::replyIsValid(reply));
++	EXPECT_TRUE(H::replyIsRetriable(reply));
++	reply.code = H::RESULT_NO_DATA;               // a holiday has no rate: final
++	EXPECT_FALSE(H::replyIsRetriable(reply));
++}
++
++// A contract building the ECB EUR/USD query for 2 January 2024, and the bytes read_http expects.
++TEST(HttpReadOracle, DeterministicQueryBytes)
++{
++	using H = OI::HttpRead;
++
++	auto build = [](H::OracleQuery& q)
++	{
++		setMem(&q, sizeof(q), 0);
++		q.source = H::getFrankfurterSourceId();
++		q.endpoint = 1;
++		q.timestamp = QPI::DateAndTime(2024, 1, 2);
++		const char* params[2] = { "EUR", "USD" };
++		for (QPI::uint64 p = 0; p < 2; ++p)
++			for (QPI::uint64 i = 0; params[p][i]; ++i)
++				q.params.set(32 * p + i, (QPI::uint8)params[p][i]);
++		const char field[] = "rate";
++		for (QPI::uint64 i = 0; i < sizeof(field) - 1; ++i)
++			q.field.set(i, (QPI::uint8)field[i]);
++		q.valueType = H::ValueType::decimal;
++		q.decimals = 6;
++	};
++
++	H::OracleQuery a, b;
++	build(a);
++	build(b);
++	EXPECT_EQ(compareMem(&a, &b, sizeof(H::OracleQuery)), 0);
++
++	// the timestamp is the packed DateAndTime read_http decodes: year << 46 | month << 42 | day << 37
++	QPI::uint64 stamp;
++	copyMem(&stamp, (const unsigned char*)&a + 40, 8);
++	EXPECT_EQ(stamp, (2024ull << 46) | (1ull << 42) | (2ull << 37));
++
++	const unsigned char* bytes = (const unsigned char*)&a;
++	EXPECT_EQ(bytes[48], 'E');
++	EXPECT_EQ(bytes[80], 'U');
++	EXPECT_EQ(bytes[176], 'r');
++	EXPECT_EQ(bytes[51], 0);                      // parameters are zero-padded
++}
++
++// core >= v1.316 counts valid replies through replyIsValidFunc: the five new interfaces must be registered there too.
++TEST(OracleInterfaces, NewInterfacesReplyIsValidRegistry)
++{
++	static unsigned char anyQuery[MAX_ORACLE_QUERY_SIZE] = {};
++	EXPECT_TRUE(OI::initOracleInterfaces());
++	EXPECT_EQ(OI::oracleInterfacesCount, 10u);
++
++	OI::EvmCallRead::OracleReply callReply{};
++	callReply.code = OI::EvmCallRead::RESULT_SUCCESS;
++	EXPECT_TRUE(OI::replyIsValidFunc[OI::EvmCallRead::oracleInterfaceIndex](anyQuery, &callReply));
++
++	OI::UtxoTxRead::OracleReply utxoReply{};
++	utxoReply.code = OI::UtxoTxRead::RESULT_SUCCESS;
++	EXPECT_TRUE(OI::replyIsValidFunc[OI::UtxoTxRead::oracleInterfaceIndex](anyQuery, &utxoReply));
++
++	OI::ContentRead::OracleReply contentReply{};
++	contentReply.code = OI::ContentRead::RESULT_SUCCESS;
++	EXPECT_TRUE(OI::replyIsValidFunc[OI::ContentRead::oracleInterfaceIndex](anyQuery, &contentReply));
++	contentReply.code = OI::ContentRead::RESULT_NOT_FOUND;
++	EXPECT_FALSE(OI::replyIsValidFunc[OI::ContentRead::oracleInterfaceIndex](anyQuery, &contentReply));
++
++	OI::EvmTxRead::OracleReply txReply{};
++	txReply.code = OI::EvmTxRead::RESULT_SUCCESS;
++	txReply.status = OI::EvmTxRead::STATUS_SUCCESS;
++	EXPECT_TRUE(OI::replyIsValidFunc[OI::EvmTxRead::oracleInterfaceIndex](anyQuery, &txReply));
++
++	OI::HttpRead::OracleReply httpReply{};
++	httpReply.code = OI::HttpRead::RESULT_SUCCESS;
++	EXPECT_TRUE(OI::replyIsValidFunc[OI::HttpRead::oracleInterfaceIndex](anyQuery, &httpReply));
++	httpReply.code = OI::HttpRead::RESULT_NOT_FINAL;
++	EXPECT_FALSE(OI::replyIsValidFunc[OI::HttpRead::oracleInterfaceIndex](anyQuery, &httpReply));
++}
++
++// END EvmCallRead / UtxoTxRead / ContentRead / EvmTxRead / HttpRead interface tests
+-- 
+2.43.0
+
