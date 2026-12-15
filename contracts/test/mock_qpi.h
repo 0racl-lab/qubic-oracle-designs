@@ -277,6 +277,9 @@ struct MockChain
     std::map<id, sint64> balances;
     uint32 tick = 1000; uint16 epoch = 250;
     sint64 burned = 0, dividends = 0;
+    // execution-fee reserve: starts with the QU burned in the IPO, refilled by qpi.burn();
+    // oracle fees are destroyed and do not count (see core doc/execution_fees.md, contracts_oracles.md)
+    sint64 reserve = 676000000;
     std::map<id, sint64> shares;      // registry shares possessed (voting rights)
     // ---- simulated HttpRead oracle
     struct MockQuery { sint64 queryId; OI::HttpRead::OracleQuery query; uint32 timeoutMs; };
@@ -397,8 +400,9 @@ struct QpiCtx
     sint64 burn(sint64 amt) const
     {
         auto& b = chain().balances; if (b[MOCK_CONTRACT_ID] < amt) return -amt;
-        b[MOCK_CONTRACT_ID] -= amt; chain().burned += amt; return b[MOCK_CONTRACT_ID];
+        b[MOCK_CONTRACT_ID] -= amt; chain().burned += amt; chain().reserve += amt; return b[MOCK_CONTRACT_ID];
     }
+    sint64 queryFeeReserve(uint32 contractIndex = 0) const { return contractIndex == 32 ? chain().reserve : 0; }   // 32 = SELF_INDEX below
     bool distributeDividends(sint64 perShare) const
     {
         auto& b = chain().balances; sint64 t = perShare * (sint64)NUMBER_OF_COMPUTORS;

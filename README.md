@@ -12,7 +12,7 @@ Proposed oracle interfaces for [Qubic](https://qubic.org). Five are implemented 
 | [**EvmTxRead**](designs/evm-tx-read.md) | When and by whom an EVM transaction happened: block, timestamp, sender, value, status | **Implemented:** core interface 8 + `read_evm_tx` service | 1,000 QU |
 | [EvmLogRead block time](prs/evmlogread-block-time/) | Pull request: add block number and timestamp to Qubic's existing EvmLogRead reply | **Ready to open:** core + oracle-machine patches | unchanged |
 | [**HttpRead**](designs/http-read.md) | Read one value from an approved public web API | **Implemented (phase 1):** core interface 9 + `read_http` service (ECB rates, ERA5 weather) | 200 QU |
-| [**FeedRegistry**](designs/http-read.md#feeds-governed-by-a-registry-contract) | Web feeds voted in by shareholders and read through HttpRead | Contract sketch + 53 tests | Oracle fee + feed fee |
+| [**FeedRegistry**](designs/http-read.md#feeds-governed-by-a-registry-contract) | Web feeds voted in by shareholders and read through HttpRead | Contract sketch + 56 tests | Oracle fee + request fee + feed fee |
 
 ## How Qubic oracles work (what this builds on)
 
@@ -58,9 +58,10 @@ It covers launch candidates (ECB reference rates via Frankfurter, Open-Meteo's w
 [`contracts/FeedRegistry.h`](contracts/FeedRegistry.h) is that registry written as a QPI contract, assuming HttpRead is live:
 
 - **Validation on-chain.** `https` only, a DNS host name (no IP addresses, ports or `user@`), URL-safe paths, typed placeholders, zero padding so each definition has one hash.
-- **Lifecycle.** Proposing a feed takes a 1 billion QU deposit. Feeds go live by standard shareholder yes/no vote, which refunds the deposit. Unvoted proposals expire after 4 epochs and their deposit is burned. Feeds are retired by vote. Definitions never change.
+- **Lifecycle.** Proposing a feed takes a 1 billion QU deposit. Feeds go live by standard shareholder yes/no vote, which refunds the deposit. Unvoted proposals expire after 4 epochs and their deposit is burned into the registry's execution-fee reserve. Feeds are retired by vote. Definitions never change.
 - **The registry is the gateway.** Contracts call `RequestValue`; the registry checks the caller, the timestamp and every parameter, takes the fee and sends an HttpRead query for the `feedreg` source. Oracle machines only serve a `feedreg` query whose request the registry recorded with that query id, so nobody can skip the registry or its fee.
-- **Fees.** A feed can charge per use and can be restricted to one contract. The proposer gets a share, shareholders get the rest, and the fee is refunded if the oracle doesn't answer.
+- **Fees.** A feed can charge per use and can be restricted to one contract. Part of each feed fee is burned into the registry's reserve, the proposer gets a share, shareholders get the rest, and the feed fee is refunded if the oracle doesn't answer.
+- **Staying alive.** The registry pays for its own execution and for the oracle notifications from its execution-fee reserve, so it burns on normal use: a small request fee on every call (kept even when a request is refused, so refusals can't drain it) and a voted share of every feed fee.
 
 It is a sketch for discussion, not a contract proposal. The [design note](designs/http-read.md#feeds-governed-by-a-registry-contract) lists what core has to agree first.
 
@@ -82,8 +83,8 @@ The headers in [`oracle_interfaces/`](oracle_interfaces) are byte-for-byte the o
 ```sh
 check/implementation.sh    # clones both upstream repos, applies the patches, runs all the tests
 check/check.sh             # compiles all five headers against qubic/core, checks sizes and offsets
-check/contract.sh          # FeedRegistry: type-check against qubic/core, 53 native tests, contract-verify
-MUTATIONS=1 check/contract.sh   # ... plus the mutation check (114 deliberate bugs, each must fail a test)
+check/contract.sh          # FeedRegistry: type-check against qubic/core, 56 native tests, contract-verify
+MUTATIONS=1 check/contract.sh   # ... plus the mutation check (133 deliberate bugs, each must fail a test)
 check/evmlogread_pr.sh     # EvmLogRead block-time PR: core develop + oracle-machine main, tests and selftest
 check/cli.sh               # qubic-cli + patch: CLI query string -> read_http / read_content -> CLI reply text
 check/devkit.sh            # devkit/ on aio-qubic-dev-kit: install, registry, compose, OM node end to end, revert

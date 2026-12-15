@@ -110,7 +110,7 @@ All of these need their terms and their exact behaviour confirmed before an adap
 
 Phase 1 puts every source in reviewed code, so each new feed waits for a release. The step after that is to let feeds be **voted in**, while keeping the fetching itself in reviewed code. With HttpRead live, this needs one contract and one more HttpRead source, not a new oracle interface.
 
-A sketch of the contract is in [`contracts/FeedRegistry.h`](../contracts/FeedRegistry.h), written as if HttpRead were live. It has 53 native tests and a mutation check (see [Checks](../README.md#checks)), passes contract-verify and type-checks against core's QPI headers together with [`HttpRead.h`](../oracle_interfaces/HttpRead.h). It has not been proposed to core.
+A sketch of the contract is in [`contracts/FeedRegistry.h`](../contracts/FeedRegistry.h), written as if HttpRead were live. It has 56 native tests and a mutation check (see [Checks](../README.md#checks)), passes contract-verify and type-checks against core's QPI headers together with [`HttpRead.h`](../oracle_interfaces/HttpRead.h). It has not been proposed to core.
 
 ### Part 1: the FeedRegistry contract
 
@@ -147,21 +147,23 @@ Around the definition, the entry stores `definitionHash` (K12 of the 396 bytes, 
 | pending | `WithdrawFeed` by the proposer | withdrawn, half the deposit refunded, half burned |
 | approved | shareholder vote "retire feed N" accepted | retired, for good |
 
-**The deposit starts at 1 billion QU** (a voted parameter, 10 million to 10 trillion). A feed is a standing claim on every oracle machine's bandwidth and on someone else's API, so proposing one should cost real money. An honest proposer gets it all back on approval; a proposal nobody votes for loses it.
+**The deposit starts at 1 billion QU** (a voted parameter, 10 million to 10 trillion). A feed is a standing claim on every oracle machine's bandwidth and on someone else's API, so proposing one should cost real money. An honest proposer gets it all back on approval; a proposal nobody votes for loses it to the registry's execution-fee reserve (`qpi.burn` refills the burning contract's own reserve).
 
 Feed ids are never reused. The same definition can't be live twice; once retired, expired or withdrawn it can be proposed again under a new id.
 
-**Votes** use QPI's standard shareholder yes/no proposals, so wallets and explorers that already show them work unchanged. Variables: approve feed, retire feed, deposit, proposer's share, proposal fee.
+**Votes** use QPI's standard shareholder yes/no proposals, so wallets and explorers that already show them work unchanged. Variables: approve feed, retire feed, deposit, proposer's share, proposal fee, burned share of feed fees, request fee.
 
-**Reading a value.** A consumer contract calls `RequestValue(feedId, timestamp, params)` with the HttpRead query fee plus the feed's `feePerUse` (`GetFeed` returns the total). The registry:
+**Reading a value.** A consumer contract calls `RequestValue(feedId, timestamp, params)` with the HttpRead query fee, the registry's request fee (100 QU to start) and the feed's `feePerUse` (`GetFeed` returns the total). The registry:
 
-1. checks the feed is approved, the caller is allowed (`restrictedTo`), the timestamp is a valid date at least `minAgeSeconds` old, and each parameter matches its kind (a real calendar date, three capital letters, a number in range, and so on). Anything wrong is refunded in full before any oracle fee is spent;
+1. checks the feed is approved, the caller is allowed (`restrictedTo`), the timestamp is a valid date at least `minAgeSeconds` old, and each parameter matches its kind (a real calendar date, three capital letters, a number in range, and so on). Anything wrong is refunded before any oracle fee is spent, except the request fee, which is burned so refusals can't be used to drain the reserve;
 2. sends an HttpRead query for the **`feedreg` source**: `endpoint` is the request id, `timestamp` and `params` are copied, `valueType` and `decimals` are the feed's;
 3. records the request, including the oracle query id, and holds the feed fee.
 
 When HttpRead answers, the reply is stored with the request and the consumer reads it with `GetRequest(requestId)`. Contracts can only call contracts with a lower index, so consumers are deployed after the registry, and they read the answer rather than being called back. The last 1,024 requests are kept.
 
-**Who earns.** The oracle fee goes to the oracle as usual. The feed fee is held until the oracle answers. On an answer (including the source saying "no data") the proposer gets 20% (a voted parameter, at most 50%) and shareholders get the rest as dividends. If the oracle times out or can't agree, the feed fee is refunded.
+**Who earns.** The oracle fee is destroyed by core, as for every oracle query; it doesn't reach any contract's reserve. The feed fee is held until the oracle answers. On an answer (including the source saying "no data") 20% is burned into the registry's reserve (a voted parameter, 5% to 50%), the proposer gets 20% (a voted parameter, at most 50%) and shareholders get the rest as dividends. If the oracle times out or can't agree, the feed fee is refunded; the request fee is not.
+
+**Keeping the registry alive.** Core's rule is that the contract initiating execution pays, and the registry starts every feed query, so its procedures and the oracle notifications are paid from its own execution-fee reserve. That reserve starts with the QU burned in the IPO (final price × 676; a failed IPO leaves the contract unusable for good) and only grows when the contract burns. If it runs out, `RequestValue` fails for every feed and every consumer at once. So the registry burns on normal use, not only when something fails: the request fee on every call, and the burned share of every earned feed fee. Forfeited deposits and proposal fees add to it too. `GetInfo` returns the current reserve and the total burned, and shareholders can raise either rate by vote if the reserve runs low.
 
 ### Part 2: the `feedreg` source in HttpRead
 

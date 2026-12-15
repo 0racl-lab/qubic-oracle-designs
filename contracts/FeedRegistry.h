@@ -40,10 +40,23 @@ using namespace QPI;
 // Feed ids are never reused.
 //
 // Money: the requester pays the HttpRead query fee (paid on to the oracle as
-// usual) plus the feed's feePerUse. The feed fee is held until the oracle
-// answers: on an answer the proposer gets proposerShareBps of it and the rest
-// is paid to shareholders as dividends at END_EPOCH; if the oracle times out
-// or cannot agree, the feed fee is refunded. The oracle fee is not refundable.
+// usual), the registry's requestFee and the feed's feePerUse. The feed fee is
+// held until the oracle answers: on an answer burnBps of it is burned into the
+// registry's execution-fee reserve, the proposer gets proposerShareBps of it and
+// the rest is paid to shareholders as dividends at END_EPOCH; if the oracle times
+// out or cannot agree, the feed fee is refunded. The oracle fee is destroyed by
+// core and is not refundable.
+//
+// The execution-fee reserve: the registry starts every HttpRead query itself, so
+// it pays for its own procedures and for the oracle notifications (core's rule:
+// the contract initiating execution pays). If the reserve runs out, RequestValue
+// stops working for every feed and every consumer at once. The reserve starts
+// with the QU burned in the IPO and is refilled by every qpi.burn() below:
+//   - requestFee on every RequestValue call, also when it is refused (so refusals
+//     cannot be used to drain the reserve; the rest of the payment is refunded),
+//   - burnBps of every feed fee that is earned,
+//   - forfeited deposits (expired, or half on withdrawal) and proposal fees.
+// The oracle fee does not count: core destroys it without adding to any reserve.
 //
 // Shareholder proposals (yes/no, applied at END_EPOCH):
 //   variable 0  approve feed <value = feedId>     (feed must be PENDING)
@@ -51,6 +64,8 @@ using namespace QPI;
 //   variable 2  propose deposit in QU             (10^7 .. 10^13)
 //   variable 3  proposer share in basis points    (0 .. 5000)
 //   variable 4  shareholder proposal fee in QU    (0 .. 10^10)
+//   variable 5  burned share of feed fees, bps    (500 .. 5000)
+//   variable 6  request fee in QU, always burned  (0 .. 10^8)
 // ============================================================================
 
 constexpr uint64 FEEDREG_CONTRACT_ASSET_NAME = 20060942981481798;   // "FEEDREG"
@@ -72,6 +87,13 @@ constexpr sint64 FEEDREG_MAX_DEPOSIT = 10000000000000;
 constexpr sint64 FEEDREG_MAX_PROPOSER_SHARE_BPS = 5000;
 constexpr sint64 FEEDREG_MAX_PROPOSAL_FEE = 10000000000;
 constexpr sint64 FEEDREG_MAX_FEE_PER_USE = 10000000000;
+// Burned into the registry's own execution-fee reserve (see the header comment).
+// burnBps + proposerShareBps can never exceed 10000 (both are capped at 5000).
+constexpr sint64 FEEDREG_DEFAULT_BURN_BPS = 2000;
+constexpr sint64 FEEDREG_MIN_BURN_BPS = 500;
+constexpr sint64 FEEDREG_MAX_BURN_BPS = 5000;
+constexpr sint64 FEEDREG_DEFAULT_REQUEST_FEE = 100;
+constexpr sint64 FEEDREG_MAX_REQUEST_FEE = 100000000;
 
 // minimum age of the requested moment: HISTORICAL 1 minute .. 31 days, FINAL 0 .. 31 days
 constexpr uint32 FEEDREG_MIN_AGE_SECONDS = 60;
@@ -83,7 +105,9 @@ constexpr uint64 FEEDREG_VAR_RETIRE_FEED = 1;
 constexpr uint64 FEEDREG_VAR_DEPOSIT = 2;
 constexpr uint64 FEEDREG_VAR_PROPOSER_SHARE_BPS = 3;
 constexpr uint64 FEEDREG_VAR_PROPOSAL_FEE = 4;
-constexpr uint64 FEEDREG_VARIABLE_COUNT = 5;
+constexpr uint64 FEEDREG_VAR_BURN_BPS = 5;
+constexpr uint64 FEEDREG_VAR_REQUEST_FEE = 6;
+constexpr uint64 FEEDREG_VARIABLE_COUNT = 7;
 
 // feed status
 constexpr uint32 FEEDREG_STATUS_NONE = 0;
@@ -242,6 +266,9 @@ public:
         sint64 dividendPool;
         sint64 totalPaidToShareholders;
         sint64 totalPaidToProposers;
+        sint64 burnBps;
+        sint64 requestFee;
+        sint64 totalBurned;               // everything this contract burned into its own reserve
     };
 
     // ------------------------------------------------------------------ validation helpers
@@ -932,6 +959,7 @@ public:
         if (locals.half > 0)
         {
             qpi.burn(locals.half);
+            state.mut().totalBurned += locals.half;
         }
         if (output.refunded > 0)
         {
@@ -957,6 +985,7 @@ public:
         Request req;
         Feed feed;
         sint64 proposerCut;
+        sint64 burnCut;
     };
     PRIVATE_PROCEDURE_WITH_LOCALS(NotifyHttpRead)
     {
@@ -979,13 +1008,19 @@ public:
             locals.feed = state.get().feeds.get(locals.req.feedId - 1);
             locals.feed.requestCount++;
             state.mut().feeds.set(locals.req.feedId - 1, locals.feed);
+            locals.burnCut = div<sint64>(locals.req.feeHeld * state.get().burnBps, 10000LL);
+            if (locals.burnCut > 0)
+            {
+                qpi.burn(locals.burnCut);
+                state.mut().totalBurned += locals.burnCut;
+            }
             locals.proposerCut = div<sint64>(locals.req.feeHeld * state.get().proposerShareBps, 10000LL);
             if (locals.proposerCut > 0)
             {
                 qpi.transfer(locals.feed.proposer, locals.proposerCut);
                 state.mut().totalPaidToProposers += locals.proposerCut;
             }
-            state.mut().dividendPool += locals.req.feeHeld - locals.proposerCut;
+            state.mut().dividendPool += locals.req.feeHeld - locals.burnCut - locals.proposerCut;
         }
         else
         {
@@ -1029,8 +1064,10 @@ public:
         sint64 oracleFee;
         sint64 cost;
         sint64 queryId;
+        sint64 kept;
     };
-    // Invocation reward must cover the oracle fee plus the feed's feePerUse (see GetFeed's requestCost).
+    // Invocation reward must cover the oracle fee, the request fee and the feed's feePerUse (see GetFeed's
+    // requestCost). The request fee is burned into the reserve even when the request is refused.
     PUBLIC_PROCEDURE_WITH_LOCALS(RequestValue)
     {
         output.returnCode = FEEDREG_OK;
@@ -1120,7 +1157,7 @@ public:
             locals.query.valueType = locals.feed.definition.valueType;
             locals.query.decimals = locals.feed.definition.decimals;
             locals.oracleFee = OI::HttpRead::getQueryFee(locals.query);
-            locals.cost = locals.oracleFee + locals.feed.feePerUse;
+            locals.cost = locals.oracleFee + state.get().requestFee + locals.feed.feePerUse;
             if (qpi.invocationReward() < locals.cost)
             {
                 output.returnCode = FEEDREG_ERR_PAYMENT;
@@ -1138,13 +1175,30 @@ public:
 
         if (output.returnCode != FEEDREG_OK)
         {
-            if (qpi.invocationReward() > 0)
+            // refused: keep the request fee (or all of a smaller payment) for the reserve, refund the rest
+            locals.kept = state.get().requestFee;
+            if (locals.kept > qpi.invocationReward())
             {
-                qpi.transfer(qpi.invocator(), qpi.invocationReward());
+                locals.kept = qpi.invocationReward();
+            }
+            if (locals.kept > 0)
+            {
+                qpi.burn(locals.kept);
+                state.mut().totalBurned += locals.kept;
+            }
+            output.charged = locals.kept;
+            if (qpi.invocationReward() > locals.kept)
+            {
+                qpi.transfer(qpi.invocator(), qpi.invocationReward() - locals.kept);
             }
             return;
         }
 
+        if (state.get().requestFee > 0)
+        {
+            qpi.burn(state.get().requestFee);
+            state.mut().totalBurned += state.get().requestFee;
+        }
         setMemory(locals.req, 0);
         locals.req.requestId = state.get().nextRequestId;
         locals.req.feedId = input.feedId;
@@ -1184,7 +1238,7 @@ public:
         output.returnCode = FEEDREG_OK;
         output.feed = state.get().feeds.get(input.feedId - 1);
         locals.query.source = OI::HttpRead::getFeedRegistrySourceId();
-        output.requestCost = OI::HttpRead::getQueryFee(locals.query) + output.feed.feePerUse;
+        output.requestCost = OI::HttpRead::getQueryFee(locals.query) + state.get().requestFee + output.feed.feePerUse;
     }
 
     // What consumer contracts read for their answer, and what an oracle machine
@@ -1298,6 +1352,10 @@ public:
         sint64 dividendPool;
         sint64 totalPaidToShareholders;
         sint64 totalPaidToProposers;
+        sint64 burnBps;
+        sint64 requestFee;
+        sint64 totalBurned;
+        sint64 feeReserve;                // the registry's execution-fee reserve right now
     };
     PUBLIC_FUNCTION(GetInfo)
     {
@@ -1311,6 +1369,10 @@ public:
         output.dividendPool = state.get().dividendPool;
         output.totalPaidToShareholders = state.get().totalPaidToShareholders;
         output.totalPaidToProposers = state.get().totalPaidToProposers;
+        output.burnBps = state.get().burnBps;
+        output.requestFee = state.get().requestFee;
+        output.totalBurned = state.get().totalBurned;
+        output.feeReserve = qpi.queryFeeReserve(SELF_INDEX);
     }
 
     // ------------------------------------------------------------------ shareholder governance
@@ -1347,6 +1409,14 @@ public:
                 {
                     locals.valid = input.data.variableOptions.value <= FEEDREG_MAX_PROPOSER_SHARE_BPS;
                 }
+                else if (input.data.variableOptions.variable == FEEDREG_VAR_BURN_BPS)
+                {
+                    locals.valid = input.data.variableOptions.value >= FEEDREG_MIN_BURN_BPS && input.data.variableOptions.value <= FEEDREG_MAX_BURN_BPS;
+                }
+                else if (input.data.variableOptions.variable == FEEDREG_VAR_REQUEST_FEE)
+                {
+                    locals.valid = input.data.variableOptions.value <= FEEDREG_MAX_REQUEST_FEE;
+                }
                 else
                 {
                     locals.valid = input.data.variableOptions.value <= FEEDREG_MAX_PROPOSAL_FEE;
@@ -1374,6 +1444,7 @@ public:
         if (state.get().proposalFee > 0)
         {
             qpi.burn(state.get().proposalFee);
+            state.mut().totalBurned += state.get().proposalFee;
         }
         if (qpi.invocationReward() > state.get().proposalFee)
         {
@@ -1397,6 +1468,8 @@ public:
         state.mut().proposeDeposit = FEEDREG_DEFAULT_DEPOSIT;
         state.mut().proposerShareBps = FEEDREG_DEFAULT_PROPOSER_SHARE_BPS;
         state.mut().proposalFee = FEEDREG_DEFAULT_PROPOSAL_FEE;
+        state.mut().burnBps = FEEDREG_DEFAULT_BURN_BPS;
+        state.mut().requestFee = FEEDREG_DEFAULT_REQUEST_FEE;
         state.mut().nextRequestId = 1;
     }
 
@@ -1474,6 +1547,14 @@ public:
             {
                 state.mut().proposalFee = locals.value;
             }
+            else if (locals.variable == FEEDREG_VAR_BURN_BPS)
+            {
+                state.mut().burnBps = locals.value;
+            }
+            else if (locals.variable == FEEDREG_VAR_REQUEST_FEE)
+            {
+                state.mut().requestFee = locals.value;
+            }
         }
 
         // 2. PENDING feeds that had their last voting epoch now: expired, deposit burned
@@ -1488,6 +1569,7 @@ public:
             if (locals.feed.deposit > 0)
             {
                 qpi.burn(locals.feed.deposit);
+                state.mut().totalBurned += locals.feed.deposit;
             }
             locals.feed.deposit = 0;
             locals.feed.status = FEEDREG_STATUS_EXPIRED;

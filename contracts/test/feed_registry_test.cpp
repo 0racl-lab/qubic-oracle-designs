@@ -573,6 +573,9 @@ TEST(Governance, InvalidProposalsAreRefused)
     EXPECT_EQ(h.openVote(FEEDREG_VAR_DEPOSIT, FEEDREG_MAX_DEPOSIT + 1), INVALID_PROPOSAL_INDEX);
     EXPECT_EQ(h.openVote(FEEDREG_VAR_PROPOSER_SHARE_BPS, FEEDREG_MAX_PROPOSER_SHARE_BPS + 1), INVALID_PROPOSAL_INDEX);
     EXPECT_EQ(h.openVote(FEEDREG_VAR_PROPOSAL_FEE, FEEDREG_MAX_PROPOSAL_FEE + 1), INVALID_PROPOSAL_INDEX);
+    EXPECT_EQ(h.openVote(FEEDREG_VAR_BURN_BPS, FEEDREG_MIN_BURN_BPS - 1), INVALID_PROPOSAL_INDEX);
+    EXPECT_EQ(h.openVote(FEEDREG_VAR_BURN_BPS, FEEDREG_MAX_BURN_BPS + 1), INVALID_PROPOSAL_INDEX);
+    EXPECT_EQ(h.openVote(FEEDREG_VAR_REQUEST_FEE, FEEDREG_MAX_REQUEST_FEE + 1), INVALID_PROPOSAL_INDEX);
     EXPECT_EQ(h.openVote(FEEDREG_VARIABLE_COUNT, 1), INVALID_PROPOSAL_INDEX);
     EXPECT_EQ(h.openVote(FEEDREG_VAR_DEPOSIT, -5), INVALID_PROPOSAL_INDEX);
     EXPECT_EQ(h.openVote(FEEDREG_VAR_DEPOSIT, 20000000, SH1, FEEDREG_DEFAULT_PROPOSAL_FEE - 1), INVALID_PROPOSAL_INDEX);  // fee short
@@ -618,13 +621,21 @@ TEST(Governance, ParametersChangeByVote)
     h.endEpoch();
     h.pass(FEEDREG_VAR_PROPOSER_SHARE_BPS, 0);
     h.endEpoch();
+    h.pass(FEEDREG_VAR_BURN_BPS, FEEDREG_MAX_BURN_BPS);
+    h.endEpoch();
+    h.pass(FEEDREG_VAR_REQUEST_FEE, 0);
+    h.endEpoch();
     h.pass(FEEDREG_VAR_PROPOSAL_FEE, 0);
     h.endEpoch();
     R::GetInfo_input gi{};
     auto info = h.GetInfo(gi);
     EXPECT_EQ(info.proposeDeposit, 20000000);
     EXPECT_EQ(info.proposerShareBps, 0);
+    EXPECT_EQ(info.burnBps, FEEDREG_MAX_BURN_BPS);
+    EXPECT_EQ(info.requestFee, 0);
     EXPECT_EQ(info.proposalFee, 0);
+    EXPECT_EQ(info.totalBurned, chain().burned);
+    EXPECT_EQ(info.feeReserve, chain().reserve);
     auto o = h.propose(frankfurter(), ALICE, 0, NULL_ID, 20000000);
     EXPECT_EQ(o.returnCode, FEEDREG_OK);
     EXPECT_EQ(h.feed(o.feedId).deposit, 20000000);
@@ -655,14 +666,15 @@ TEST(Request, SendsHttpReadQueryAndRecordsIt)
     H h;
     uint64 f = h.approved(frankfurter(), 1000);
     R::GetFeed_input gi{f};
-    EXPECT_EQ(h.GetFeed(gi).requestCost, 200 + 1000);
-    sint64 consumer = bal(CONSUMER);
-    auto o = h.request(f, NOV20, EURUSD, CONSUMER, 1200 + 99);           // 99 too much
+    EXPECT_EQ(h.GetFeed(gi).requestCost, 200 + 100 + 1000);           // oracle fee + request fee + feed fee
+    sint64 consumer = bal(CONSUMER), reserve = chain().reserve;
+    auto o = h.request(f, NOV20, EURUSD, CONSUMER, 1300 + 99);           // 99 too much
     ASSERT_EQ(o.returnCode, FEEDREG_OK);
     EXPECT_EQ(o.requestId, 1u);
-    EXPECT_EQ(o.charged, 1200);
-    EXPECT_EQ(bal(CONSUMER), consumer - 1200);
+    EXPECT_EQ(o.charged, 1300);
+    EXPECT_EQ(bal(CONSUMER), consumer - 1300);
     EXPECT_EQ(chain().oracleFeesPaid, 200);
+    EXPECT_EQ(chain().reserve, reserve + 100);                         // request fee burned into the reserve
     EXPECT_EQ(h.s->heldFees, 1000);
 
     ASSERT_EQ(chain().queries.size(), 1u);
@@ -690,12 +702,12 @@ TEST(Request, SendsHttpReadQueryAndRecordsIt)
     h.invariant();
 }
 
-TEST(Request, AnswerPaysProposerAndShareholders)
+TEST(Request, AnswerBurnsAndPaysProposerAndShareholders)
 {
     H h;
-    uint64 f = h.approved(frankfurter(), 1000);
+    uint64 f = h.approved(frankfurter(), 10000);
     auto o = h.request(f, NOV20, EURUSD);
-    sint64 alice = bal(ALICE);
+    sint64 alice = bal(ALICE), reserve = chain().reserve;
     h.notify(h.lastQueryId(), ORACLE_QUERY_STATUS_SUCCESS, 1053200);
     R::Request r = h.req(o.requestId);
     EXPECT_EQ(r.status, FEEDREG_REQUEST_ANSWERED);
@@ -703,17 +715,19 @@ TEST(Request, AnswerPaysProposerAndShareholders)
     EXPECT_EQ(r.reply.intValue, 1053200);                // 1.0532 USD per EUR, 6 decimals
     EXPECT_EQ(r.feeHeld, 0);
     EXPECT_EQ(r.answerTick, chain().tick);
-    EXPECT_EQ(bal(ALICE), alice + 200);                  // 20% of the feed fee
-    EXPECT_EQ(h.s->dividendPool, 800);
+    EXPECT_EQ(chain().reserve, reserve + 2000);          // 20% of the feed fee burned into the reserve
+    EXPECT_EQ(bal(ALICE), alice + 2000);                 // 20% to the proposer
+    EXPECT_EQ(h.s->dividendPool, 6000);                  // 60% to shareholders
     EXPECT_EQ(h.s->heldFees, 0);
     EXPECT_EQ(h.feed(f).requestCount, 1u);
     h.invariant();
     h.notify(h.lastQueryId(), ORACLE_QUERY_STATUS_SUCCESS, 1);    // a repeat changes nothing
     EXPECT_EQ(h.req(o.requestId).reply.intValue, 1053200);
-    EXPECT_EQ(bal(ALICE), alice + 200);
+    EXPECT_EQ(bal(ALICE), alice + 2000);
+    EXPECT_EQ(chain().reserve, reserve + 2000);
     h.endEpoch();
-    EXPECT_EQ(chain().dividends, 676);                   // 1 QU per share; 124 stay in the pool
-    EXPECT_EQ(h.s->dividendPool, 124);
+    EXPECT_EQ(chain().dividends, 676 * 8);               // 8 QU per share; 592 stay in the pool
+    EXPECT_EQ(h.s->dividendPool, 592);
     h.invariant();
 }
 
@@ -726,7 +740,7 @@ TEST(Request, SourceSaysNoDataStillCountsAsAnswered)
     R::Request r = h.req(o.requestId);
     EXPECT_EQ(r.status, FEEDREG_REQUEST_ANSWERED);
     EXPECT_EQ(r.reply.code, OI::HttpRead::RESULT_NO_DATA);
-    EXPECT_EQ(h.s->dividendPool, 800);                   // the source was read; the fee is earned
+    EXPECT_EQ(h.s->dividendPool, 600);                   // the source was read; the fee is earned
     h.invariant();
 }
 
@@ -742,7 +756,7 @@ TEST(Request, NoAnswerRefundsTheFeedFeeOnly)
         R::Request r = h.req(o.requestId);
         EXPECT_EQ(r.status, FEEDREG_REQUEST_NOT_ANSWERED);
         EXPECT_EQ(r.reply.code, 0u);
-        EXPECT_EQ(bal(CONSUMER), consumer - 200);        // the oracle fee is gone, the feed fee is back
+        EXPECT_EQ(bal(CONSUMER), consumer - 300);        // oracle and request fees are gone, the feed fee is back
         EXPECT_EQ(bal(ALICE), alice);
         EXPECT_EQ(h.s->dividendPool, 0);
         EXPECT_EQ(h.feed(f).requestCount, 0u);
@@ -760,33 +774,40 @@ TEST(Request, UnknownNotificationIsIgnored)
     h.invariant();
 }
 
-TEST(Request, FreeFeedCostsOnlyTheOracleFee)
+TEST(Request, FreeFeedCostsOnlyTheOracleAndRequestFees)
 {
     H h;
     uint64 f = h.approved(frankfurter());
-    auto o = h.request(f, NOV20, EURUSD, CONSUMER, 200);
+    auto o = h.request(f, NOV20, EURUSD, CONSUMER, 300);
     EXPECT_EQ(o.returnCode, FEEDREG_OK);
-    EXPECT_EQ(o.charged, 200);
+    EXPECT_EQ(o.charged, 300);
     h.notify(h.lastQueryId(), ORACLE_QUERY_STATUS_SUCCESS, 7);
     EXPECT_EQ(h.s->dividendPool, 0);
     h.invariant();
 }
 
-TEST(Request, RefusalsRefundEverything)
+TEST(Request, RefusalsKeepOnlyTheRequestFee)
 {
     H h;
     uint64 f = h.approved(frankfurter(), 1000);
     auto pending = h.propose(withUrl("https://example.com/x"));
-    sint64 before = bal(CONSUMER);
+    sint64 before = bal(CONSUMER), reserve = chain().reserve;
     EXPECT_EQ(h.request(99, NOV20, EURUSD, CONSUMER, 5000).returnCode, FEEDREG_ERR_NOT_FOUND);
     EXPECT_EQ(h.request(0, NOV20, EURUSD, CONSUMER, 5000).returnCode, FEEDREG_ERR_NOT_FOUND);
     EXPECT_EQ(h.request(pending.feedId, NOV20, {}, CONSUMER, 5000).returnCode, FEEDREG_ERR_WRONG_STATUS);
     EXPECT_EQ(h.request(f, DateAndTime(), EURUSD, CONSUMER, 5000).returnCode, FEEDREG_ERR_TIMESTAMP);
-    EXPECT_EQ(h.request(f, NOV20, EURUSD, CONSUMER, 1199).returnCode, FEEDREG_ERR_PAYMENT);
+    EXPECT_EQ(h.request(f, NOV20, EURUSD, CONSUMER, 1299).returnCode, FEEDREG_ERR_PAYMENT);
     chain().oracleRejects = true;
     EXPECT_EQ(h.request(f, NOV20, EURUSD, CONSUMER, 5000).returnCode, FEEDREG_ERR_ORACLE_REFUSED);
     chain().oracleRejects = false;
-    EXPECT_EQ(bal(CONSUMER), before);
+    auto small = h.request(99, NOV20, EURUSD, CONSUMER, 30);              // less than the request fee: all of it kept
+    EXPECT_EQ(small.returnCode, FEEDREG_ERR_NOT_FOUND);
+    EXPECT_EQ(small.charged, 30);
+    EXPECT_EQ(h.request(99, NOV20, EURUSD, CONSUMER, 0).returnCode, FEEDREG_ERR_NOT_FOUND);   // nothing paid, nothing kept
+    EXPECT_EQ(bal(CONSUMER), before - 6 * 100 - 30);                     // six refusals at the request fee, plus the 30
+    EXPECT_EQ(chain().reserve, reserve + 6 * 100 + 30);                  // all of it went into the reserve
+    R::GetInfo_input gi{};
+    EXPECT_EQ(h.GetInfo(gi).totalBurned, chain().burned);
     EXPECT_EQ(chain().queries.size(), 0u);
     EXPECT_EQ(h.s->nextRequestId, 1u);
     h.invariant();
@@ -823,7 +844,7 @@ TEST(Request, RestrictedFeedServesOnlyItsContract)
     uint64 f = h.approved(frankfurter(), 0, CONSUMER);
     sint64 before = bal(CONSUMER2);
     EXPECT_EQ(h.request(f, NOV20, EURUSD, CONSUMER2).returnCode, FEEDREG_ERR_RESTRICTED);
-    EXPECT_EQ(bal(CONSUMER2), before);
+    EXPECT_EQ(bal(CONSUMER2), before - FEEDREG_DEFAULT_REQUEST_FEE);         // a refusal keeps only the request fee
     auto o = h.request(f, NOV20, EURUSD, CONSUMER);
     EXPECT_EQ(o.returnCode, FEEDREG_OK);
     EXPECT_EQ(h.req(o.requestId).requester, CONSUMER);
@@ -856,10 +877,10 @@ TEST(Request, RingOfRecentRequests)
         qids.push_back(h.lastQueryId());
     }
     sint64 before = bal(CONSUMER);
-    EXPECT_EQ(h.request(f, NOV20, EURUSD, CONSUMER, 200).returnCode, FEEDREG_ERR_BUSY);   // 1025 would reuse request 1's slot
-    EXPECT_EQ(bal(CONSUMER), before);
+    EXPECT_EQ(h.request(f, NOV20, EURUSD, CONSUMER, 300).returnCode, FEEDREG_ERR_BUSY);   // 1025 would reuse request 1's slot
+    EXPECT_EQ(bal(CONSUMER), before - FEEDREG_DEFAULT_REQUEST_FEE);
     h.notify(qids[1], ORACLE_QUERY_STATUS_SUCCESS, 1);                                  // request 2 answered: not the slot needed
-    EXPECT_EQ(h.request(f, NOV20, EURUSD, CONSUMER, 200).returnCode, FEEDREG_ERR_BUSY);
+    EXPECT_EQ(h.request(f, NOV20, EURUSD, CONSUMER, 300).returnCode, FEEDREG_ERR_BUSY);
     h.notify(qids[0], ORACLE_QUERY_STATUS_SUCCESS, 1);                                  // request 1 answered
     auto o = h.request(f, NOV20, EURUSD);
     EXPECT_EQ(o.returnCode, FEEDREG_OK);
@@ -884,6 +905,59 @@ static uint32 paramResult(uint8 kind, const std::string& value)
     d.paramKinds.set(0, kind);
     uint64 f = h.approved(d);
     return h.request(f, NOV20, {value}).returnCode;
+}
+
+// ============================================================ execution-fee reserve
+
+TEST(Reserve, NormalUseRefillsTheReserve)
+{
+    // a registry where every feed is approved and every request answered must still burn
+    H h;
+    uint64 f = h.approved(frankfurter(), 5000);
+    sint64 start = chain().reserve;
+    for (int i = 0; i < 20; i++)
+    {
+        ASSERT_EQ(h.request(f, NOV20, EURUSD).returnCode, FEEDREG_OK);
+        h.notify(h.lastQueryId(), ORACLE_QUERY_STATUS_SUCCESS, 1);
+    }
+    EXPECT_EQ(chain().reserve, start + 20 * (100 + 1000));   // request fee + 20% of each feed fee
+    EXPECT_EQ(chain().oracleFeesPaid, 20 * 200);               // oracle fees never reach the reserve
+    R::GetInfo_input gi{};
+    EXPECT_EQ(h.GetInfo(gi).totalBurned, chain().burned);
+    h.invariant();
+}
+
+TEST(Reserve, FeeSplitUsesEachShareAndAddsUp)
+{
+    // highest burn with a different proposer share: each cut uses its own rate, nothing unaccounted for
+    H h;
+    h.pass(FEEDREG_VAR_BURN_BPS, FEEDREG_MAX_BURN_BPS);
+    h.endEpoch();
+    h.pass(FEEDREG_VAR_PROPOSER_SHARE_BPS, 1000);
+    h.endEpoch();
+    uint64 f = h.approved(frankfurter(), 999);
+    sint64 reserve = chain().reserve, alice = bal(ALICE);
+    h.request(f, NOV20, EURUSD);
+    h.notify(h.lastQueryId(), ORACLE_QUERY_STATUS_SUCCESS, 1);
+    EXPECT_EQ(chain().reserve, reserve + 100 + 499);         // request fee + 50% of 999, rounded down
+    EXPECT_EQ(bal(ALICE), alice + 99);                        // 10% of 999, rounded down
+    EXPECT_EQ(h.s->dividendPool, 401);                        // the rest, rounding included, to shareholders
+    h.invariant();
+}
+
+TEST(Reserve, ForfeitedDepositsAndProposalFeesAreCounted)
+{
+    H h;
+    auto w = h.propose(withUrl("https://example.com/w"));
+    R::WithdrawFeed_input wi{w.feedId};
+    h.WithdrawFeed(wi, ALICE);
+    h.propose(withUrl("https://example.com/e"));
+    for (int i = 0; i < FEEDREG_PENDING_EPOCHS; i++) h.endEpoch();
+    h.openVote(FEEDREG_VAR_DEPOSIT, 20000000);
+    R::GetInfo_input gi{};
+    EXPECT_EQ(h.GetInfo(gi).totalBurned, FEEDREG_DEFAULT_DEPOSIT / 2 + FEEDREG_DEFAULT_DEPOSIT + FEEDREG_DEFAULT_PROPOSAL_FEE);
+    EXPECT_EQ(h.GetInfo(gi).totalBurned, chain().burned);
+    h.invariant();
 }
 
 TEST(Params, IsoDate)
@@ -934,9 +1008,9 @@ TEST(Params, PaddingAndUnusedSlots)
     in.feedId = f; in.timestamp = NOV20;
     for (int j = 0; j < 3; j++) for (int i = 0; i < (int)EURUSD[j].size(); i++) in.params.set(j * 32 + i, EURUSD[j][i]);
     in.params.set(127, 1);                                                                          // last byte of slot 4
-    EXPECT_EQ(h.RequestValue(in, CONSUMER, 200).returnCode, FEEDREG_ERR_PARAMS);
+    EXPECT_EQ(h.RequestValue(in, CONSUMER, 300).returnCode, FEEDREG_ERR_PARAMS);
     in.params.set(127, 0);
-    EXPECT_EQ(h.RequestValue(in, CONSUMER, 200).returnCode, FEEDREG_OK);
+    EXPECT_EQ(h.RequestValue(in, CONSUMER, 300).returnCode, FEEDREG_OK);
     h.invariant();
 }
 
